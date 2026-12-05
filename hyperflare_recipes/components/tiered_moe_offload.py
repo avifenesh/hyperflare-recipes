@@ -16,9 +16,11 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+import hashlib
 import json
 from pathlib import Path
 import struct
+import tempfile
 from typing import Any, ClassVar
 
 from safetensors.torch import load_file
@@ -739,6 +741,7 @@ class ExpertSlabLayout:
     template_impl_plan: Any
     template_impl_type: type
     template_rep_spec: tuple[type, str, Any, type, dict[str, Any]] | None = None
+    w4a16_workspace: tuple[tuple[int, ...], torch.dtype] | None = None
 
 
 @weight_container(("a1_gscale", "w1_alphas", "a2_gscale", "w2_alphas"))
@@ -770,17 +773,28 @@ class OffloadedLayerScales:
         object.__setattr__(self, "_runtime", runtime)
 
 
+def _write_packed_extent(directory: Path, payload: bytes | memoryview) -> Path:
+    """Publish a complete slab or directory under its packed byte digest."""
+    path = directory / (hashlib.sha256(payload).hexdigest() + ".bin")
+    if path.exists():
+        return path
+    with tempfile.TemporaryDirectory(dir=directory) as scratch:
+        temporary = Path(scratch) / "extent"
+        temporary.write_bytes(payload)
+        temporary.replace(path)
+    return path
+
+
 class TieredExpertExtentPacker:
     """Streams one MoE layer at a time into 4 KiB-aligned external extent segments.
 
-    Reuses previously serialized segments when ``extents_manifest.json`` matches
-    the layer count, expert count, and slab byte geometry.
+    W4A16 segments are addressed by packed content. Other layouts use the
+    extent manifest in the checkpoint's configured directory.
     """
 
     def __init__(self, config: TieredMoeConfig) -> None:
         self.config = config
         self.extents_dir = Path(config.extents_dir)
-        self.extents_dir.mkdir(parents=True, exist_ok=True)
         self.layout: ExpertSlabLayout | None = None
         self.layer_scales: list[OffloadedLayerScales] = []
         self._reuse_existing = False
@@ -906,24 +920,27 @@ class TieredExpertExtentPacker:
             raise ValueError("tiered MoE packer requires unpacked 4-tensor b12x FP4 PreparedExperts (no CSF scales)")
 
         rep_spec: tuple[type, str, Any, type, dict[str, Any]] | None = None
+        w4a16_workspace = None
         if impl.representation is not None:
+            from b12x.moe._shared.kernels.w4a16.prepare import W4A16PackedWeights
+
             rep = impl.representation
             rep_val = getattr(rep, "value", None)
             required_attrs = ("w13_rp", "w13_sfb", "w2_rp", "w2_sfb")
-            if rep_val is None or not all(hasattr(rep_val, attr) for attr in required_attrs):
-                raise ValueError(
-                    f"unsupported prepared expert representation {type(rep_val).__name__}; "
-                    "expected 4-tensor repacked weights aliasing w1_fp4/w2_fp4/w1_blockscale/w2_blockscale"
-                )
-            if (
-                rep_val.w13_rp.data_ptr() != impl.w1_fp4.data_ptr()
-                or rep_val.w2_rp.data_ptr() != impl.w2_fp4.data_ptr()
-                or rep_val.w13_sfb.data_ptr() != impl.w1_blockscale.data_ptr()
-                or rep_val.w2_sfb.data_ptr() != impl.w2_blockscale.data_ptr()
-            ):
-                raise ValueError(
-                    "repacked expert representation must alias w1_fp4, w2_fp4, w1_blockscale, and w2_blockscale"
-                )
+            if isinstance(rep_val, W4A16PackedWeights):
+                if impl.a4_prefill_scales or rep_val.source_format != "modelopt_nvfp4":
+                    raise ValueError("tiered W4A16 requires ordinary NVFP4 weights with A16 prefill")
+                required_attrs = ("w13", "w13_scale", "w2", "w2_scale")
+                if (rep_val.w13_global_scale.data_ptr() != impl.w1_alphas.data_ptr()
+                        or rep_val.w2_global_scale.data_ptr() != impl.w2_alphas.data_ptr()):
+                    raise ValueError("tiered W4A16 requires canonical per-expert global scales")
+                w4a16_workspace = (tuple(rep_val.workspace.shape), rep_val.workspace.dtype)
+            canonical = (impl.w1_fp4, impl.w1_blockscale, impl.w2_fp4, impl.w2_blockscale)
+            for attr, tensor in zip(required_attrs, canonical, strict=True):
+                plane = getattr(rep_val, attr, None)
+                if plane is None or plane.data_ptr() != tensor.data_ptr() or plane.shape != tensor.shape:
+                    raise ValueError(f"unsupported prepared expert representation {type(rep_val).__name__}: "
+                                     f"{attr} must alias the canonical weight or scale plane")
             scalar_meta = {
                 k: v for k, v in vars(rep_val).items()
                 if k not in (*required_attrs, "num_experts") and not isinstance(v, torch.Tensor)
@@ -947,23 +964,37 @@ class TieredExpertExtentPacker:
         raw_total = b_w1 + b_w2 + b_w1s + b_w2s
         slab_bytes = _round_up(raw_total, ALIGN_4K)
 
+        if self.layout is not None and (self.layout.template_rep_spec != rep_spec
+                                         or self.layout.w4a16_workspace != w4a16_workspace):
+            raise ValueError("tiered MoE layers must share a prepared expert representation")
         if self.layout is None:
+            if w4a16_workspace is not None:
+                # Packed W4A16 and W4A4 slabs can have identical byte counts.
+                self.extents_dir = self.extents_dir / "w4a16-packed"
+            self.extents_dir.mkdir(parents=True, exist_ok=True)
             self.layout = ExpertSlabLayout(
                 b_w1=b_w1, b_w2=b_w2, b_w1s=b_w1s, b_w2s=b_w2s, slab_bytes=slab_bytes,
                 w1_shape=tuple(w1.shape[1:]), w2_shape=tuple(w2.shape[1:]),
                 w1s_shape=tuple(w1s.shape[1:]), w2s_shape=tuple(w2s.shape[1:]),
                 w1_dtype=w1.dtype, w2_dtype=w2.dtype, w1s_dtype=w1s.dtype, w2s_dtype=w2s.dtype,
                 template_outer_plan=prepared.plan, template_impl_plan=impl.plan, template_impl_type=type(impl),
-                template_rep_spec=rep_spec,
+                template_rep_spec=rep_spec, w4a16_workspace=w4a16_workspace,
             )
-            self._reuse_existing = self._check_existing(self.layout)
+            if w4a16_workspace is None:
+                self._reuse_existing = self._check_existing(self.layout)
 
         # Persist tiny FP32 per-expert scales in VRAM (~8 KiB/layer)
+        def resident_scale(value: torch.Tensor) -> torch.Tensor:
+            if value.numel() not in (1, E):
+                raise ValueError("tiered MoE requires one FP32 scale per expert or a shared scalar")
+            values = value.detach().reshape(-1).expand(E).to(device=device, dtype=torch.float32)
+            return persistent_copy(values.contiguous())
+
         scales = OffloadedLayerScales(
-            a1_gscale=persistent_copy(impl.a1_gscale.detach().to(device=device, dtype=torch.float32).contiguous()),
-            w1_alphas=persistent_copy(impl.w1_alphas.detach().to(device=device, dtype=torch.float32).contiguous()),
-            a2_gscale=persistent_copy(impl.a2_gscale.detach().to(device=device, dtype=torch.float32).contiguous()),
-            w2_alphas=persistent_copy(impl.w2_alphas.detach().to(device=device, dtype=torch.float32).contiguous()),
+            a1_gscale=resident_scale(impl.a1_gscale),
+            w1_alphas=resident_scale(impl.w1_alphas),
+            a2_gscale=resident_scale(impl.a2_gscale),
+            w2_alphas=resident_scale(impl.w2_alphas),
             num_experts=prepared.num_experts,
             hidden_size=prepared.hidden_size,
             intermediate_size=prepared.intermediate_size,
@@ -972,7 +1003,7 @@ class TieredExpertExtentPacker:
         for t in (scales.a1_gscale, scales.w1_alphas, scales.a2_gscale, scales.w2_alphas):
             record_numeric_tensor(t)
         self.layer_scales.append(scales)
-        if not self._reuse_existing or self._cached_scales_cpu is None:
+        if w4a16_workspace is None and (not self._reuse_existing or self._cached_scales_cpu is None):
             self._scales_to_save.append({
                 "a1_gscale": scales.a1_gscale.detach().cpu(),
                 "w1_alphas": scales.w1_alphas.detach().cpu(),
@@ -981,9 +1012,6 @@ class TieredExpertExtentPacker:
             })
 
         if not self._reuse_existing:
-            if self._cur_seg_file is None or (self._cur_seg_offset + E * slab_bytes > SEGMENT_TARGET_BYTES and self._cur_seg_offset > 0):
-                self._open_next_segment()
-
             w1_cpu = w1.reshape(-1).view(torch.uint8).reshape(E, b_w1).cpu()
             w2_cpu = w2.reshape(-1).view(torch.uint8).reshape(E, b_w2).cpu()
             w1s_cpu = w1s.reshape(-1).view(torch.uint8).reshape(E, b_w1s).cpu()
@@ -994,7 +1022,17 @@ class TieredExpertExtentPacker:
             packed[:, b_w1 + b_w2 : b_w1 + b_w2 + b_w1s].copy_(w1s_cpu)
             packed[:, b_w1 + b_w2 + b_w1s : raw_total].copy_(w2s_cpu)
 
-            self._cur_seg_file.write(memoryview(packed.numpy()))
+            payload = memoryview(packed.numpy())
+            if w4a16_workspace is not None:
+                # Re-read every layer's scales and planes. Weights from distinct
+                # checkpoints can have identical layouts and different values.
+                self._cur_seg_idx = len(self._seg_paths)
+                self._seg_paths.append(_write_packed_extent(self.extents_dir, payload))
+                self._cur_seg_offset = 0
+            else:
+                if self._cur_seg_file is None or self._cur_seg_offset + E * slab_bytes > SEGMENT_TARGET_BYTES:
+                    self._open_next_segment()
+                self._cur_seg_file.write(payload)
             for e in range(E):
                 self._dir_entries.append((self._cur_seg_idx, self._cur_seg_offset + e * slab_bytes, slab_bytes))
             self._cur_seg_offset += E * slab_bytes
@@ -1008,7 +1046,11 @@ class TieredExpertExtentPacker:
             return self._dir_path, tuple(self._seg_paths), self.layout
         if self.layout is None or len(self.layer_scales) != self.config.num_layers:
             raise RuntimeError(f"expected {self.config.num_layers} ingested layers, found {len(self.layer_scales)}")
-        if not self._reuse_existing:
+        if self.layout.w4a16_workspace is not None:
+            directory = b"".join(struct.pack("<IIQQ", index, 0, offset, size)
+                                 for index, offset, size in self._dir_entries)
+            self._dir_path = _write_packed_extent(self.extents_dir, directory)
+        elif not self._reuse_existing:
             if self._cur_seg_file is not None:
                 self._cur_seg_file.flush()
                 self._cur_seg_file.close()
@@ -1236,18 +1278,18 @@ class TieredMoeRuntime:
         stg_rep = None
         if self.layout.template_rep_spec is not None:
             rep_cls, rep_qmode, rep_layout, val_cls, scalar_meta = self.layout.template_rep_spec
-            stg_rep = rep_cls(
-                quant_mode=rep_qmode,
-                layout=rep_layout,
-                value=val_cls(
-                    w13_rp=self.stg_w1,
-                    w13_sfb=self.stg_w1s,
-                    w2_rp=self.stg_w2,
-                    w2_sfb=self.stg_w2s,
-                    num_experts=S_max,
-                    **scalar_meta,
-                ),
-            )
+            if self.layout.w4a16_workspace is not None:
+                shape, dtype = self.layout.w4a16_workspace
+                workspace = persistent_zeros(shape, dtype=dtype, device=self.device)
+                record_numeric_tensor(workspace)
+                planes = dict(w13=self.stg_w1, w13_scale=self.stg_w1s, w13_global_scale=self.stg_w1a,
+                              w2=self.stg_w2, w2_scale=self.stg_w2s, w2_global_scale=self.stg_w2a,
+                              workspace=workspace)
+            else:
+                planes = dict(w13_rp=self.stg_w1, w13_sfb=self.stg_w1s,
+                              w2_rp=self.stg_w2, w2_sfb=self.stg_w2s)
+            stg_rep = rep_cls(quant_mode=rep_qmode, layout=rep_layout,
+                              value=val_cls(num_experts=S_max, **planes, **scalar_meta))
         stg_impl = self.layout.template_impl_type(
             plan=stg_impl_plan,
             a1_gscale=self.stg_a1g, w1_fp4=self.stg_w1, w1_blockscale=self.stg_w1s, w1_alphas=self.stg_w1a,

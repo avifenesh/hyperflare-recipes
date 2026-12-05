@@ -121,10 +121,14 @@ def expected_quantization(geometry: QwenGeometry = QWEN38_GEOMETRY):
 
 
 def _linear(prefix, rows, columns, quant=None, *, quantization=None):
-    if quantization is not None and prefix in quantization:
-        from ignition.preparation.quantization import linear_format
+    if quantization is not None:
+        if prefix in quantization:
+            from ignition.preparation.quantization import linear_format
 
-        quant = {"mxfp8": "MXFP8", "mxfp4": "MXFP4", "nvfp4": quantization[prefix]["quant_algo"]}[linear_format(quantization, prefix)]
+            storage = linear_format(quantization, prefix)
+            quant = {"mxfp8": "MXFP8", "mxfp4": "MXFP4", "nvfp4": quantization[prefix]["quant_algo"]}[storage]
+        else:
+            quant = None
     if quant == "MXFP4":
         yield f"{prefix}.weight", "U8", (rows, columns // 2)
         yield f"{prefix}.weight_scale", "U8", (rows, columns // 32)

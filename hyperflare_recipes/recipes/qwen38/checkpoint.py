@@ -195,12 +195,25 @@ def _validate_config(config: dict) -> QwenGeometry:
                     raise CheckpointError(
                         f"quantized_layers.{name}: expected {recipe!r}, got {actual.get(name)!r}"
                     )
-            else:
+            elif name in actual:
                 storage = linear_format(actual, name)
                 if storage not in ("mxfp8", "mxfp4", "nvfp4"):
                     raise CheckpointError(
                         f"{name}: Qwen dense projections do not support {storage} storage"
                     )
+        for i in range(geometry.num_hidden_layers):
+            layer = f"{qwen38.TEXT_PREFIX}.layers.{i}"
+            groups = [("mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj")]
+            if i in geometry.qsa_layers:
+                groups.append(("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"))
+            else:
+                groups.extend((("linear_attn.in_proj_a", "linear_attn.in_proj_b"),
+                               ("linear_attn.in_proj_qkv", "linear_attn.in_proj_z")))
+            for group in groups:
+                names = [f"{layer}.{member}" for member in group]
+                formats = {linear_format(actual, n) if n in actual else "bf16" for n in names}
+                if len(formats) != 1:
+                    raise CheckpointError(f"fused projections must share storage format: {', '.join(names)}")
     except ValueError as exc:
         raise CheckpointError(str(exc)) from exc
     extra = actual.keys() - expected.keys()

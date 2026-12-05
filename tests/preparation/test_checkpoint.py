@@ -231,6 +231,43 @@ def test_checkpoint_metadata_does_not_import_torch(snapshot, monkeypatch):
     assert report["validation"]["tensor_payloads_read"] is False
 
 
+def test_undeclared_dense_projection_requires_bf16_matrix(snapshot, manifest):
+    config = json.loads((snapshot / "config.json").read_text())
+    prefix = "model.language_model.layers.0.linear_attn.out_proj"
+    quantization = config["quantization_config"]["quantized_layers"]
+    del quantization[prefix]
+    _validate_config(config)
+    with pytest.raises(CheckpointError, match="expected BF16"):
+        _validate_tensors(manifest.tensors, quantization)
+    tensors = dict(manifest.tensors)
+    weight = tensors[prefix + ".weight"]
+    tensors[weight.name] = replace(weight, dtype="BF16")
+    with pytest.raises(CheckpointError, match="unmapped tensor"):
+        _validate_tensors(tensors, quantization)
+    del tensors[prefix + ".weight_scale"]
+    _validate_tensors(tensors, quantization)
+
+
+def test_qwen4_fused_ba_weights_require_matching_storage():
+    from hyperflare_recipes.recipes.qwen38.geometry import QWEN4_35B_GEOMETRY as geometry
+
+    layers = qwen38.expected_quantization(geometry)
+    config = {
+        "architectures": [geometry.architecture], "model_type": geometry.model_type,
+        "text_config": {**geometry.text_geometry, "rope_parameters": {**qwen38.ROPE_GEOMETRY, "rope_type": "default"},
+                        "layer_types": ["full_attention" if i in geometry.qsa_layers else "linear_attention"
+                                        for i in range(geometry.num_hidden_layers)]},
+        "vision_config": geometry.vision_geometry,
+        "quantization_config": {"quant_method": "modelopt", "quant_algo": "MIXED_PRECISION", "quantized_layers": layers},
+    }
+    prefix = f"{qwen38.TEXT_PREFIX}.layers.0.linear_attn"
+    del layers[f"{prefix}.in_proj_b"]
+    with pytest.raises(CheckpointError, match="fused projections"):
+        _validate_config(config)
+    del layers[f"{prefix}.in_proj_a"]
+    assert _validate_config(config) == geometry
+
+
 @pytest.mark.parametrize("algo", ["NVFP4", "W4A16_NVFP4"])
 def test_dense_storage_follows_quantization_config(snapshot, manifest, algo):
     config = json.loads((snapshot / "config.json").read_text())

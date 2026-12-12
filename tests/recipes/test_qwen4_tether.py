@@ -1,0 +1,130 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""Qwen4 Tether planning, snapshot layout, and checkpoint compatibility."""
+
+from dataclasses import replace
+
+import pytest
+
+from ignition.cli import parse_args, preparation
+from ignition.errors import UsageError
+from ignition.parameters import ParameterContext
+from ignition.registry import ResolvedModel
+from hyperflare_recipes.components.tether_geometry import TetherConfig
+from hyperflare_recipes.recipes import recipes
+from hyperflare_recipes.recipes.qwen38.geometry import QWEN4_35B_GEOMETRY as G
+from hyperflare_recipes.recipes.qwen38.recipe import QWEN4_35B_RECIPE as RECIPE
+from hyperflare_recipes.recipes.qwen38.state import HybridStateLayout
+
+
+def config(**overrides):
+    raw = dict(model_type="qwen4_tether", tether_version=4, hidden_size=2048, hc_count=4,
+               vocab_size=248320, d_draft=2048, intermediate_size=4096, num_draft_layers=5,
+               self_num_heads=16, self_head_dim=128, use_gdn_state_readout=True,
+               target_kv_layer_ids=[11, 19, 27, 35, 39], target_gdn_layer_ids=[10, 18, 26, 34, 38],
+               use_trilinear_selector=True, use_dynamic_conv=True, use_ple_ngram=True)
+    raw.update(overrides)
+    return TetherConfig.from_dict(raw, target_hidden=G.hidden_size, target_vocabulary=G.vocab_size,
+        target_hc_count=G.hc_count, target_qsa_layers=G.qsa_layers, target_gdn_layers=G.gdn_layers,
+        target_kv_heads=G.num_key_value_heads, target_head_dim=G.head_dim,
+        target_gdn_k_heads=G.linear_num_key_heads, target_gdn_v_heads=G.linear_num_value_heads)
+
+
+def test_tether_layout():
+    layout = HybridStateLayout.build(speculative_tokens=7, world_size=1, draft_config=config(), geometry=G)
+    assert layout.row_bytes == RECIPE.speculative_methods["tether"].ranks[1].state_row_bytes
+    assert layout.region("target_residual").nbytes == 16384
+    assert layout.region("target_residual_position").nbytes == 24
+    assert layout.draft_ring_capacity == 0
+    assert not any(r.name.startswith("draft") for r in layout.regions)
+
+
+@pytest.mark.parametrize("bad", [
+    dict(hc_count=1), dict(vocab_size=248077), dict(target_kv_layer_ids=[10, 19, 27, 35, 39]),
+    dict(target_gdn_layer_ids=[11, 18, 26, 34, 38]), dict(conv_kernel_size=3),
+    dict(target_gdn_num_v_heads=16), dict(target_num_kv_heads=1), dict(kv_sink_tokens=1024),
+    dict(use_trilinear_selector=False), dict(rotary_dim=63),
+])
+def test_tether_incompatible_checkpoint(bad):
+    with pytest.raises(ValueError):
+        config(**bad)
+
+
+def test_tether_cli(tmp_path):
+    import torch
+    from safetensors.torch import save_file
+
+    (tmp_path / "config.json").write_text("{}")
+    save_file({"enorm.weight": torch.zeros(2048, dtype=torch.bfloat16)}, tmp_path / "model.safetensors")
+    model = ResolvedModel(RECIPE, RECIPE.checkpoints[0], None)
+    args = parse_args(["export", "qwen4-35b-a3b", "--speculative-method", "tether",
+                       "--draft-checkpoint", str(tmp_path), "--tether-ple", "--draft-projection-quantization",
+                       "nvfp4", "--draft-head-quantization", "nvfp4", "--prompt-logprobs"],
+                      recipes=recipes())
+    params = preparation.resolve_parameters(model, args)
+    ctx = ParameterContext(recipe=RECIPE, checkpoint=model.checkpoint, root=params, defaults=RECIPE.parameters)
+    assert params.filter_world_sizes((1, 2, 4), ctx) == (1,)
+    assert params.tether_ple and params.draft_projection_quantization == "nvfp4"
+    assert params.speculation.method == "tether"
+    assert "--tether-ple" in params.reproduction_args(ctx)
+    with pytest.raises(UsageError, match="draft-checkpoint"):
+        replace(params, draft_checkpoint=None).validate(ctx)
+    with pytest.raises(UsageError, match="one GPU"):
+        params.validate(replace(ctx, world_size=2))
+    with pytest.raises(UsageError, match="Tether draft options"):
+        replace(params, speculation=replace(params.speculation, method="dflash2")).validate(ctx)
+
+
+def test_tether_kv_split_schedule():
+    from hyperflare_recipes.components.tether import _tether_kv_splits
+
+    batches = (1, 2, 4, 6, 8, 16)
+    assert [_tether_kv_splits(b, 1024, 7, (12, 1)) for b in batches] == [16, 16, 8, 8, 8, 1]
+    assert [_tether_kv_splits(b, 1024, 7, (12, 0)) for b in batches] == [4, 4, 4, 1, 1, 1]
+    assert _tether_kv_splits(1, 1024, 3, (12, 1)) == 4
+    for window in range(32, 2049, 32):
+        for b in batches:
+            assert window % (32 * _tether_kv_splits(b, window, 7, (12, 1))) == 0
+
+
+def test_tether_identity_tracks_checkpoint_bytes_and_ple(tmp_path):
+    from types import SimpleNamespace
+
+    import torch
+    from safetensors.torch import save_file
+
+    from hyperflare_recipes.recipes.qwen38.bootstrap import PreparationConfig, _identity
+
+    manifest = SimpleNamespace(geometry=G, headers_sha256="target", metadata_sha256={"config.json": "config"})
+    draft = config()
+    params = replace(RECIPE.parameters, draft_checkpoint=str(tmp_path),
+                     speculation=replace(RECIPE.parameters.speculation, method="tether"))
+    cfg = PreparationConfig(parameters=params, geometry=G, draft_snapshot=tmp_path, snapshot_budget_bytes=256 << 20)
+    weights = tmp_path / "model.safetensors"
+    save_file({"enorm.weight": torch.zeros(2048, dtype=torch.bfloat16)}, weights)
+    before = _identity(manifest, config=cfg, draft_config=draft)
+    assert before == _identity(manifest, config=cfg, draft_config=draft)
+    with_ple = replace(cfg, parameters=replace(params, tether_ple=True))
+    assert before != _identity(manifest, config=with_ple, draft_config=draft)
+    save_file({"enorm.weight": torch.ones(2048, dtype=torch.bfloat16)}, weights)
+    assert before != _identity(manifest, config=cfg, draft_config=draft)
+
+
+def test_tether_native_head_accounting_and_incomplete_snapshot(tmp_path):
+    from hyperflare_recipes.recipes.qwen38.recipe import Qwen38Checkpoint
+
+    checkpoint = Qwen38Checkpoint(**vars(RECIPE.checkpoints[0]), mxfp8_lm_head=True)
+    shared = replace(RECIPE.parameters, draft_checkpoint=str(tmp_path),
+                     speculation=replace(RECIPE.parameters.speculation, method="tether"))
+    separate = replace(shared, draft_quantization=replace(shared.draft_quantization, draft_head_quantization="nvfp4"))
+    ctx = ParameterContext(recipe=RECIPE, checkpoint=checkpoint, root=separate, defaults=RECIPE.parameters,
+                           gpus=(), world_size=1)
+    (tmp_path / "config.json").write_text("{}")
+    with pytest.raises(UsageError, match="model.safetensors"):
+        separate.validate(ctx)
+    (tmp_path / "model.safetensors").touch()
+    separate.validate(ctx)
+    assert RECIPE.weights_bytes(checkpoint, 1, separate) == RECIPE.weights_bytes(checkpoint, 1, shared) + 286_064_644
+    with pytest.raises(UsageError, match="choose one Tether projection"):
+        replace(separate, draft_projection_quantization="nvfp4",
+                online_mxfp8=replace(separate.online_mxfp8, enabled=True)).validate(ctx)

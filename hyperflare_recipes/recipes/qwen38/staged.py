@@ -652,9 +652,11 @@ class _StemLayer0PleStage:
         token_ids_source: torch.Tensor | None,
         has_gdn_records: bool,
         want_outgoing_pred: bool,
+        tether_ple_inactive=None,
     ):
         self.embedding = embedding
         self.ple = ple
+        self.tether_ple_inactive = tether_ple_inactive
         self.embedding_injection = embedding_injection
         self.tiered_moe = tiered_moe
         self.attn_hc, self.attention, self.mlp_hc, self.moe = layer0
@@ -690,6 +692,8 @@ class _StemLayer0PleStage:
         ple_meta = _rebuild_ple(token_ids, history, gdn_shared, gdn_only)
         self.ple.publish_lookahead(ple_meta)
         self.ple.embedding_lookup.publish(ple_meta)
+        if self.tether_ple_inactive is not None:
+            self.tether_ple_inactive.publish()
         embedding = self.embedding(token_ids=ple_meta.token_ids, num_rows=gdn.num_tokens)
         if self.tiered_moe is not None:
             self.tiered_moe.embed_prefetch(embedding, gdn.num_tokens)
@@ -720,6 +724,8 @@ class _StemLayer0PleStage:
             want_outgoing_pred=self.want_outgoing_pred,
         )
         (residual,) = carry_out
+        if self.tether_ple_inactive is not None:
+            self.tether_ple_inactive.wait_ready(residual)
         if hasattr(self.ple, "add_to_residual"):
             residual, normalized = self.ple.add_to_residual(residual, ple_meta, None)
         else:
@@ -1229,6 +1235,7 @@ def _build_body_stages(
         has_gdn_records,
         has_reductions,
         l0_out_pred,
+        decoder.tether_ple_inactive is not None,
         _attn_structural_tag(layer0[1], is_qsa=False),
         _hc_structural_tag(layer0[0], layer0[2]),
         _moe_structural_tag(layer0[3], tiered_moe),
@@ -1246,6 +1253,7 @@ def _build_body_stages(
         token_ids_source=None if dynamic_token_ids else decoder.state.inputs.token_ids,
         has_gdn_records=has_gdn_records,
         want_outgoing_pred=l0_out_pred,
+        tether_ple_inactive=decoder.tether_ple_inactive,
     )
     stages.append(
         CompiledStage(

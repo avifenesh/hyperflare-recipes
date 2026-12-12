@@ -240,10 +240,11 @@ class Qwen38Parameters(RecipeParameters):
         if (
             self.online_mxfp8.enabled
             or self.draft_quantization.draft_head_quantization is not None
-        ) and (self.speculation is None or self.speculation.method != "dflash2"):
-            raise UsageError("Flash Next online MXFP8 and draft head conversion require --speculative-method dflash2")
+        ) and (self.speculation is None or self.speculation.method not in ("dflash2", "tether")):
+            raise UsageError("Flash Next online MXFP8 and draft head conversion require --speculative-method dflash2 or tether")
         if (
             self.draft_quantization.draft_head_quantization is not None
+            and not (self.speculation.method == "tether" and self.draft_quantization.draft_head_quantization == "nvfp4")
             and isinstance(context.checkpoint, Qwen38Checkpoint)
             and context.checkpoint.mxfp8_lm_head
         ):
@@ -348,6 +349,8 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
             draft_repo, revision=draft_rev, cache_dir=plan.hub_cache,
             allow_patterns=("config.json", "model.safetensors"),
         ))
+    elif speculation is not None and speculation.method == "tether":
+        draft_snapshot = Path(plan.parameters.draft_checkpoint).expanduser().resolve(strict=True)
     prep_kwargs = common_preparation_kwargs(
         plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
     )
@@ -538,6 +541,61 @@ RECIPE = Recipe(
     image_bytes=32 << 20,
 )
 
+
+@dataclass(frozen=True)
+class Qwen4Parameters(Qwen38Parameters):
+    """Tether reads full, unsharded target KV and recurrent state on Qwen4."""
+
+    draft_checkpoint: str | None = param(
+        None, flag="--draft-checkpoint", metavar="PATH", value_type=str,
+        group="advanced options", scope=ParameterScope.DRAFT_WEIGHT,
+        requires_speculation=True, help="local directory containing the Qwen4 Tether checkpoint",
+    )
+    draft_projection_quantization: str | None = param(
+        None, flag="--draft-projection-quantization", choices=("nvfp4",),
+        group="advanced options", scope=ParameterScope.DRAFT_WEIGHT,
+        requires_speculation=True, help="pack Tether backbone projections as NVFP4 during preparation",
+    )
+    tether_ple: bool = param(
+        False, flag="--tether-ple", group="advanced options", scope=ParameterScope.DRAFT_WEIGHT,
+        requires_speculation=True, help="read the target n-gram embeddings for the pending Tether token",
+    )
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        size = super().adjust_weights_bytes(weights_bytes, context)
+        if self.speculation is None or self.speculation.method != "tether":
+            return size
+        g = QWEN4_35B_GEOMETRY
+        if self.draft_quantization.draft_head_quantization == "nvfp4":
+            # TP1 has 128-aligned vocabulary rows, one scale per 16 values and one FP32 gain.
+            size += g.vocab_size * (g.hidden_size // 2 + g.hidden_size // 16) + 4
+        return size
+
+    def filter_world_sizes(self, world_sizes, context):
+        sizes = super().filter_world_sizes(world_sizes, context)
+        if self.speculation is not None and self.speculation.method == "tether":
+            return tuple(n for n in sizes if n == 1)
+        return sizes
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if self.speculation is None or self.speculation.method != "tether":
+            if self.draft_checkpoint is not None or self.draft_projection_quantization or self.tether_ple:
+                raise UsageError("Tether draft options require --speculative-method tether")
+            return
+        if context.world_size not in (None, 1):
+            raise UsageError("Tether requires unsharded target state on one GPU")
+        if not self.draft_checkpoint:
+            raise UsageError("Tether requires --draft-checkpoint PATH")
+        directory = Path(self.draft_checkpoint).expanduser()
+        from hyperflare_recipes.components.draft_snapshot import has_draft_checkpoint_files
+
+        if not has_draft_checkpoint_files(directory):
+            raise UsageError("Tether requires config.json and model.safetensors in --draft-checkpoint")
+        if self.online_mxfp8.enabled and self.draft_projection_quantization:
+            raise UsageError("choose one Tether projection format with --online-mxfp8 or --draft-projection-quantization")
+
+
 QWEN4_35B_RECIPE = Recipe(
     name="qwen4_35b",
     served_model_name="Qwen4-35B-A3B",
@@ -564,7 +622,7 @@ QWEN4_35B_RECIPE = Recipe(
     ),
     context=QWEN4_35B_GEOMETRY.max_position_embeddings,
     page_tokens=64,
-    parameters=Qwen38Parameters(
+    parameters=Qwen4Parameters(
         max_concurrency=32,
         max_concurrency_limit=64,
         prefill_chunk=4096,
@@ -575,7 +633,7 @@ QWEN4_35B_RECIPE = Recipe(
             packed_verification=True,
             graph_budget=64,
             method="mtp",
-            supported_methods=("mtp", "dflash2"),
+            supported_methods=("mtp", "dflash2", "tether"),
         ),
         vision=VisionParameters(),
         prompt_logprobs=PromptLogprobsParameters(),
@@ -596,6 +654,10 @@ QWEN4_35B_RECIPE = Recipe(
         4: _costs(16_636_160, 36_864, _GRAPH_BYTES_QWEN4_35B[4], speculating=False, target_layers=10),
     }),
     speculative_methods=MappingProxyType({
+        "tether": SpeculativeMethod(MappingProxyType({
+            n: _costs(row, page, _GRAPH_BYTES_QWEN4_35B[n] + (1 << 30), speculating=False, target_layers=10)
+            for n, row, page in ((1, 68_860_928, 69_632), (2, 34_618_368, 36_864), (4, 17_660_928, 36_864))
+        }), draft_bytes=1_040_874_144, label="Tether", mixed_prefill=False),
         "dflash2": SpeculativeMethod(MappingProxyType({
             1: _costs(74_087_168, 69_632, _GRAPH_BYTES_QWEN4_35B[1] + (1 << 30), speculating=False, target_layers=10),
             2: _costs(37_223_168, 36_864, _GRAPH_BYTES_QWEN4_35B[2] + (1 << 30), speculating=False, target_layers=10),

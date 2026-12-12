@@ -17,7 +17,7 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   native MXFP8 vocabulary heads are
   loaded directly and shared across target decoding, prompt logprobs, prefix
   resume, MTP (without synthesizing an NVFP4 draft head), and DFlash2
-  (`--draft-head-quantization` requires BF16 checkpoint `lm_head`).
+  (DFlash2 draft head conversion requires BF16 checkpoint `lm_head`).
   Qwen PLE n-gram tables (26.8 GiB for Flash Next) store once in the core and
   deliver indirectly into GPU row buffers before layer 1; Helios reads from disk
   by default (sharing reader and row cache across local GPUs) or from host RAM
@@ -32,7 +32,7 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   taps averaged hyperconnection layers 5/15/25/35/45, five 2,048-token draft
   rings); rejects `--mixed-prefill` and YaRN contexts `> 262,144`.
   `--online-mxfp8` and `--draft-head-quantization nvfp4|mxfp8` require
-  `--speculative-method dflash2`; `--mtp-expert-quantization nvfp4` requires
+  DFlash2 or Qwen4 Tether. `--mtp-expert-quantization nvfp4` requires
   `--speculative-method mtp`. `--online-mxfp8` defaults to
   `--online-mxfp8-scope draft` (converting eligible BF16 DFlash2 draft
   projections while leaving target and `lm_head` weights at checkpoint
@@ -105,6 +105,37 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   `qwen4-35b-a3b` RoCE sharded QSA, SM120 TP2 A4 prefill, and checkpoint-native
   MXFP8 `lm_head` GPU export and serving remain open in
   [docs/TODO.txt](../TODO.txt).
+
+### Qwen4 Tether on one GPU
+
+`--speculative-method tether` selects a parallel drafter for Qwen4-35B-A3B.
+It reads target attention pages and gated delta network state at the layers
+specified by the checkpoint. Each request retains the last accepted target
+residual and its position. Tether has no draft KV ring. The drafter weights,
+proposal scratch and optional head still consume memory.
+
+Pass a local directory containing `config.json` and `model.safetensors` with
+`--draft-checkpoint`. The default projection format is BF16. Select either
+`--draft-projection-quantization nvfp4` or `--online-mxfp8` to convert eligible
+draft projections. The optional `--draft-head-quantization nvfp4` builds a
+separate proposal head from BF16 or checkpoint-native MXFP8. The target
+keeps its verification head. `--tether-ple` enables the trained n-gram
+projection and a second embedding request channel over the target table.
+
+For the [Tether v4 checkpoint](https://huggingface.co/Avifenesh/Qwen4-35B-A3B-Tether)
+and a local Qwen4-35B-A3B NVFP4 target snapshot in `TARGET`, run
+
+```bash
+hf download Avifenesh/Qwen4-35B-A3B-Tether config.json model.safetensors --local-dir ./tether
+ignition export "$TARGET" --gpus 0 --max-concurrency 1 --prefill-chunk-size 256 \
+  --speculative-method tether --draft-checkpoint ./tether --mtp-draft-tokens 7 \
+  --tether-ple --draft-head-quantization nvfp4 --draft-projection-quantization nvfp4 \
+  --autotune-effort off
+```
+
+Tether requires TP1 and separate prefill graphs. The checkpoint determines
+the maximum block width. The example targets SM121 with seven proposals and
+one active request. Existing MTP and DFlash2 exports keep their defaults.
 
 ## `qwen38_dense` (`qwen3.8-27b`, `qwen3.8-27b-qad`)
 

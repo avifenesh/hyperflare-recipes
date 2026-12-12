@@ -1,0 +1,126 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""Exercise Tether reads and accepted-prefix writes against explicit tensor references."""
+
+import os
+
+import pytest
+import torch
+
+from hyperflare_recipes.components.paged_batch import Metadata
+from hyperflare_recipes.components.tether import (
+    PreparedTetherContext,
+    _tether_indexed_gdn_readout_kernel,
+    _tether_paged_kv_cross_attn_split_kernel,
+    _tether_paged_kv_merge_kernel,
+)
+from hyperflare_recipes.recipes.qwen38.tether import (
+    _tether_ple_publish_inactive_op,
+    _tether_ple_publish_op,
+)
+
+pytestmark = pytest.mark.skipif(
+    os.getenv("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires the CUDA test suite",
+)
+
+
+def test_tether_acceptance_and_width_one():
+    dest = torch.full((6, 16384), -7, device="cuda", dtype=torch.bfloat16)[:, :8192]
+    save = PreparedTetherContext(dest)
+    for width in (8, 1, 4):
+        length = torch.tensor([width, 0, 1], dtype=torch.int32, device="cuda")
+        rows = torch.tensor([4, 2, 1], device="cuda")
+        meta = Metadata.pack(
+            torch.tensor([13, 0, 21], device="cuda"), length, rows,
+            torch.zeros((3, 2), dtype=torch.int32, device="cuda"),
+            torch.arange(3 * width, device="cuda").view(3, width),
+            torch.tensor([3], dtype=torch.int32, device="cuda"),
+            token_capacity=3 * width, sample_count=3 * width,
+        )
+        count = torch.tensor([max(1, width - 2), 0, 1], dtype=torch.int32, device="cuda")
+        residual = torch.randn(3 * width, 8192, device="cuda", dtype=torch.bfloat16)
+        expected = dest.clone()
+        expected[4] = residual[max(0, width - 3)]
+        expected[1] = residual[width]
+        save(residual, count, meta)
+        torch.testing.assert_close(dest, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("splits", [1, 4, 8, 16])
+def test_tether_fp8_paged_attention(splits):
+    torch.manual_seed(77)
+    batch, kv_heads, k, dim = 4, 2, 7, 256
+    m = 4 * k
+    q = torch.randn(batch, kv_heads, m, dim, device="cuda", dtype=torch.bfloat16)
+    key, value = [torch.randn(18, 64, 2, dim, device="cuda").to(torch.float8_e4m3fn) for _ in range(2)]
+    pages = torch.arange(18, device="cuda", dtype=torch.int32).expand(batch, -1).clone()
+    pages[0, 0], pages[0, 2], pages[0, 8] = -1, 0, 18
+    pages[1].fill_(-1)
+    starts = torch.tensor([1101, 63, 1, 204], device="cuda")
+    active = torch.tensor([True, True, True, False], device="cuda")
+    partial = torch.empty(batch, kv_heads, splits, m, dim, device="cuda")
+    lse = torch.empty(batch, kv_heads, splits, m, device="cuda")
+    out = torch.empty(batch, k, 8, dim, dtype=torch.bfloat16, device="cuda")
+    ks, vs = torch.tensor([0.5], device="cuda"), torch.tensor([1.25], device="cuda")
+    _tether_paged_kv_cross_attn_split_kernel[(batch, kv_heads, splits)](
+        q, key, value, pages, starts, active, ks, vs, partial, lse, out,
+        *key.stride()[:3], *value.stride()[:3], 18, 18, 18,
+        dim ** -0.5, k, 8, 2, m, 32, 128, 64, 1024, 16, 32, splits,
+        num_warps=4, num_stages=2,
+    )
+    if splits > 1:
+        _tether_paged_kv_merge_kernel[(batch * m, kv_heads)](partial, lse, active, out, k, 8, 2, m, dim, splits)
+    assert not out[1].count_nonzero()
+    assert not out[3].count_nonzero()
+    for b in (0, 2):
+        pos = torch.arange(int(starts[b]), device="cuda")
+        block = pages[b, pos // 64]
+        valid = ((pos < 16) | (pos >= starts[b] - 1008)) & (block >= 0) & (block < 18)
+        index = block[valid].long(), pos[valid] % 64
+        key_rows, value_rows = (t.float()[index].transpose(0, 1) for t in (key, value))
+        scores = (q[b].float() @ key_rows.transpose(-1, -2)) * (0.5 / 16)
+        expected = scores.bfloat16().float().softmax(-1) @ value_rows * 1.25
+        expected = expected.view(8, k, dim).transpose(0, 1)
+        torch.testing.assert_close(out[b].float(), expected, rtol=.015, atol=.003)
+
+
+def test_tether_gdn_indexed_readout():
+    torch.manual_seed(1234)
+    recurrent = torch.randn(5, 33, 128, 128, device="cuda")[:, :32]
+    rows = torch.tensor([3, 1, 0, 4], device="cuda")
+    active = torch.tensor([True, True, True, False], device="cuda")
+    q = torch.randn(4, 7, 16, 128, device="cuda", dtype=torch.bfloat16)
+    out = torch.empty(4, 7, 32, 128, device="cuda", dtype=torch.bfloat16)
+    _tether_indexed_gdn_readout_kernel[(4, 32, 4)](
+        q, recurrent, rows, active, out, *recurrent.stride()[:3], 5,
+        128 ** -0.5, 7, 16, 32, 128, 128, 32, num_warps=4,
+    )
+    normed = q.float() * torch.rsqrt(q.float().square().sum(-1, keepdim=True) + 1e-6) * 128 ** -0.5
+    expected = torch.einsum("bhvd,bkhd->bkhv", recurrent[rows].bfloat16(),
+                            normed.repeat_interleave(2, dim=2).bfloat16())
+    expected[2:] = 0
+    torch.testing.assert_close(out, expected, rtol=.01, atol=.001)
+
+
+def test_tether_ple_history_and_inactive_rows():
+    eos = 248044
+    history = torch.tensor([[2, 3], [5, eos], [7, 9]], device="cuda")
+    bonus = torch.tensor([11, 12, 13], device="cuda")
+    active = torch.tensor([True, True, False], device="cuda")
+    mult = torch.tensor([23703573157769, 20109073645365, 8052911324071], device="cuda")
+    primes = torch.arange(10007, 10039, 2, device="cuda")
+    offsets = primes.cumsum(0) - primes
+    hashes = torch.zeros(64, 16, dtype=torch.int64, device="cuda")
+    mailbox = torch.zeros(1025, dtype=torch.int64, device="cuda")
+    sequence = torch.tensor([97], device="cuda")
+    _tether_ple_publish_op(bonus, history, active, mult, primes, offsets, hashes, mailbox, sequence, 64, eos)
+    p1 = history[:, 1]
+    p2 = torch.where(p1 == eos, eos, history[:, 0])
+    mix = (bonus * mult[0]) ^ (p1 * mult[1])
+    ids = torch.stack((mix, mix ^ (p2 * mult[2])), dim=1).repeat_interleave(8, dim=1) % primes + offsets
+    assert torch.equal(hashes[:2], ids[:2])
+    assert (hashes[2:] == -1).all()
+    assert torch.equal(mailbox[:-1], hashes.flatten()) and mailbox[-1] == 97
+    _tether_ple_publish_inactive_op(mailbox, sequence + 1, 1024)
+    assert (mailbox[:-1] == -1).all() and mailbox[-1] == 98

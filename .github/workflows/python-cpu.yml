@@ -213,6 +213,7 @@ jobs:
             tests/recipes/nemotron_h/test_config.py \
             tests/recipes/test_kimi3_preparation.py \
             tests/recipes/test_muse_spark_preparation.py \
+            tests/recipes/test_qwen4_tether.py \
             tests/recipes/test_qwen38_dense_dflash.py
           .venv/bin/python -m pytest -q -ra \
             tests/components/test_dflash2.py -k "draft_snapshot or dflash2_geometry_import"

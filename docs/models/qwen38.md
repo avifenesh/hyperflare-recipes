@@ -48,7 +48,9 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
 - **Recipe-specific options (`Qwen38Parameters`):**
   - `--deterministic-moe` asks b12x to reduce resident target expert outputs
     in a repeatable order on SM120/121. The flag defaults to off. Enabling it
-    can cost throughput and changes rounding relative to atomic accumulation.
+    can select different kernels, change rounding relative to atomic
+    accumulation and reduce throughput. Generated tokens can differ between
+    the two settings even with the same prompt and seed.
     Repeatability checks cover Qwen4-35B-A3B NVFP4 on GB10 at fixed graph
     shapes. Concurrent requests can still produce different tokens as the
     scheduler changes prompt packing and decode batch sizes.

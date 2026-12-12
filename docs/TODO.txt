@@ -7,6 +7,11 @@
     export and live `flare run` serving on `ignition@86018cf1` and
     `flashinfer-python@0ac499ae`.
 
+[ ] Qualify Qwen `--deterministic-moe` on Qwen3.8 checkpoints, SM120 and
+    multiple ranks. Compare speculative verification with single-token
+    decoding. Update `qualify/gpu_replay.py` to set the prefill chunk through
+    recipe parameters and check compiled and eager whole-model replay.
+
 [ ] Compare Inkling 2 effort-zero generation with the canonical target using
     the static NVFP4 checkpoint. Native TP4 emits analysis in content_text and
     violates exact-output prompts; a long-prefix lookup also intermittently

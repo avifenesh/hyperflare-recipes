@@ -240,6 +240,14 @@ def test_validate_and_preparation_config_reject_sm103_and_offload_a16():
         )
 
 
+@pytest.mark.parametrize("capability, offloaded", [((10, 3), False), ((12, 0), True), ((12, 1), True)])
+def test_deterministic_moe_rejects_unsupported_weight_loading(monkeypatch, capability, offloaded):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: capability)
+    with pytest.raises(ValueError, match="deterministic target MoE requires resident experts on SM120/121"):
+        ModelWeights.load(SimpleNamespace(), torch.device("cuda:0"), deterministic_moe=True,
+                          tiered_packer=object() if offloaded else None)
+
+
 def test_model_weights_load_and_loader_init_guards(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (10, 3))
     with pytest.raises(ValueError, match="SM120/121"):

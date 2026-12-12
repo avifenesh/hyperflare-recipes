@@ -134,6 +134,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.native_dense_activations.enabled
 
     @property
+    def deterministic_moe(self) -> bool:
+        return self.parameters.deterministic_moe
+
+    @property
     def force_moe_decode_a16(self) -> bool:
         return self.parameters.force_moe_decode_a16
 
@@ -197,6 +201,8 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("draft head quantization must be nvfp4 or mxfp8")
         if self.mtp_expert_quantization not in (None, "nvfp4"):
             raise ValueError("MTP expert quantization must be nvfp4")
+        if self.deterministic_moe and self.tiered_moe_offload.enabled:
+            raise ValueError("--deterministic-moe requires resident experts")
         if self.expert_scale_compression not in (None, "csf"):
             raise ValueError("expert scale compression must be None or 'csf'")
         if (
@@ -395,7 +401,7 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None, steerin
     if config is not None:
         value["arithmetic"] = dict(native_dense_activations=config.native_dense_activations,
             force_moe_decode_a16=config.force_moe_decode_a16,
-            **({"deterministic_moe": True} if config.parameters.deterministic_moe else {}),
+            **({"deterministic_moe": True} if config.deterministic_moe else {}),
             expert_scale_compression=config.expert_scale_compression,
             shard_hyperconnections=config.shard_hyperconnections,
             **({} if config.target_head_quantization is None else {
@@ -722,7 +728,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
         weights = ModelWeights.load(manifest, device, progress=progress, shard=shard,
             shard_hyperconnections=config.shard_hyperconnections,
             force_moe_decode_a16=config.force_moe_decode_a16,
-            deterministic_moe=config.parameters.deterministic_moe,
+            deterministic_moe=config.deterministic_moe,
             expert_scale_compression=config.expert_scale_compression,
             tiered_packer=tiered.packer,
             include_replicated_row_shard=include_replicated_row_shard,
@@ -862,7 +868,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
         namespace={"config": manifest.metadata_sha256["config.json"], "headers": manifest.headers_sha256, "world_size": shard.world_size,
                    "shard_hyperconnections": config.shard_hyperconnections,
                    "force_moe_decode_a16": config.force_moe_decode_a16,
-                   **({"deterministic_moe": True} if config.parameters.deterministic_moe else {}),
+                   **({"deterministic_moe": True} if config.deterministic_moe else {}),
                    "speculative_method": config.speculative_method,
                    "online_mxfp8": config.online_mxfp8, "draft_head_quantization": config.draft_head_quantization,
                    **({"online_mxfp8_scope": config.online_mxfp8_scope}
@@ -1237,7 +1243,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             "compiled_decoder": compile_decoder, "rank": rank, "world_size": shard.world_size,
             "shard_hyperconnections": config.shard_hyperconnections,
             "force_moe_decode_a16": config.force_moe_decode_a16,
-            "deterministic_moe": config.parameters.deterministic_moe,
+            "deterministic_moe": config.deterministic_moe,
             "expert_scale_compression": config.expert_scale_compression,
             "target_head_quantization": config.target_head_quantization}
         if scoring is not None:

@@ -183,7 +183,14 @@ def test_deterministic_moe_is_an_explicit_target_option():
     assert not parameters("--no-deterministic-moe").deterministic_moe
     enabled = parameters("--deterministic-moe")
     assert enabled.deterministic_moe and enabled.speculation == default.speculation
-    assert parameters("--no-mtp", "--deterministic-moe").speculation is None
+    resident = parameters("--no-mtp", "--deterministic-moe")
+    assert resident.speculation is None
+    assert PreparationConfig(parameters=resident).deterministic_moe
+    with pytest.raises(UsageError, match="--deterministic-moe requires resident experts"):
+        parameters("--no-mtp", "--deterministic-moe", "--enable-offload")
+    offloaded = replace(resident, tiered_moe_offload=replace(resident.tiered_moe_offload, enabled=True))
+    with pytest.raises(ValueError, match="--deterministic-moe requires resident experts"):
+        PreparationConfig(parameters=offloaded)
     for capability in ((12, 0), (12, 1), (10, 3)):
         gpu = planning.Gpu(0, "device", "GPU-0", 128 << 30, 127 << 30, capability)
         context = ParameterContext(recipe=model.recipe, checkpoint=model.checkpoint, root=enabled, gpus=(gpu,))

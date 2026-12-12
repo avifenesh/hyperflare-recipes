@@ -103,8 +103,11 @@ def test_qwen_shared_expert_overlaps_routing_or_precedes_it_on_the_main_stream(m
     monkeypatch.setattr(moe, "register_finalizer", lambda session, callback, *, workspace: None)
     monkeypatch.setattr(moe, "ConcurrentSharedExpert",
                         lambda mlp, **options: SharedExpertOverlap(launches, constructed, mlp, **options))
-    weights = SimpleNamespace(router=torch.zeros((512, 2560), dtype=torch.bfloat16), shared=None,
-                              experts=SimpleNamespace(num_experts=512, hidden_size=2560, intermediate_size=512))
+    weights = moe.QwenMoeWeights(
+        router=torch.zeros((512, 2560), dtype=torch.bfloat16),
+        shared=None,
+        experts=SimpleNamespace(num_experts=512, hidden_size=2560, intermediate_size=512),
+    )
     arena = ScratchArena("cpu", overlap=overlap)
     source = torch.zeros((rows, 2560), dtype=torch.bfloat16)
     prepared = moe.PreparedQwenMoe(source, weights, session=None, name="moe", workspace=arena,

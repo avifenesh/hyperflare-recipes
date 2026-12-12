@@ -571,3 +571,43 @@ def test_actual_packed_a16_decode_and_calibrated_a4_prefill_graphs(manifest):
             print(json.dumps({"component": "actual_layer0_packed_precision_512_experts_top10",
                               "role": name, "tokens": len(cpu_source), "reference_rows": rows,
                               "relative_l2_error": relative}))
+
+
+@pytest.mark.parametrize("tokens", [1, 64])
+@torch.no_grad()
+def test_qwen4_deterministic_target_moe_replay(tokens):
+    snapshot = Path(os.environ.get("FLARE_QWEN4_SNAPSHOT", "/data/models/Qwen4-35B-A3B-NVFP4"))
+    if not snapshot.is_dir():
+        pytest.skip("Qwen4-35B-A3B NVFP4 snapshot unavailable")
+    assert os.environ.get("CUDA_VISIBLE_DEVICES")
+    device = torch.device("cuda", 0)
+    if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+        pytest.skip("deterministic target expert reduction requires SM120/121")
+    checkpoint = inspect_qwen38_checkpoint(snapshot)
+    prefix = f"{TEXT_PREFIX}.layers.2.mlp."
+    with QwenWeightLoader(checkpoint, device, prefixes=(prefix,)) as loader:
+        weights = QwenMoeWeights.load(loader, 2, deterministic_output=True)
+    generator = torch.Generator(device=device).manual_seed(135 + tokens)
+    source = torch.randn((tokens, 2048), generator=generator, dtype=torch.bfloat16, device=device) * 0.25
+    workspace = ScratchArena(device)
+    with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
+        moe = PreparedQwenMoe(source, weights, session=session, name="ordered_experts",
+                              workspace=workspace, projection_workspace=workspace)
+        assert moe.experts.plan.query.deterministic_output
+        moe.functional(session=session)
+        workspace.finalize()
+        workspace.freeze()
+        workspace.release_preparation()
+        reference = moe(source).clone()
+        assert reference.isfinite().all() and reference.norm() > 0
+        actual = torch.empty_like(reference)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual.copy_(moe(source))
+        for _ in range(16):
+            actual.fill_(float("nan"))
+            allocated = torch.cuda.memory_stats()["allocation.all.allocated"]
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocated
+            assert torch.equal(actual.view(torch.int16), reference.view(torch.int16))

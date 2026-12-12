@@ -163,3 +163,32 @@ def test_terminal_prefill_catalog_split(chunk, expected_terminal):
     if terminal:
         inferred_window = max((c for c in caps if c not in terminal), default=0)
         assert inferred_window == 256
+
+
+def test_deterministic_moe_is_an_explicit_target_option():
+    from ignition import planning
+    from ignition.cli import parse_args, preparation
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext
+    from hyperflare_recipes.recipes import recipes, resolve
+
+    model = resolve("qwen3.8-flash")
+
+    def parameters(*flags):
+        args = parse_args(["export", "qwen3.8-flash", *flags], recipes=recipes())
+        return preparation.resolve_parameters(model, args)
+
+    default = parameters()
+    assert not default.deterministic_moe
+    assert not parameters("--no-deterministic-moe").deterministic_moe
+    enabled = parameters("--deterministic-moe")
+    assert enabled.deterministic_moe and enabled.speculation == default.speculation
+    assert parameters("--no-mtp", "--deterministic-moe").speculation is None
+    for capability in ((12, 0), (12, 1), (10, 3)):
+        gpu = planning.Gpu(0, "device", "GPU-0", 128 << 30, 127 << 30, capability)
+        context = ParameterContext(recipe=model.recipe, checkpoint=model.checkpoint, root=enabled, gpus=(gpu,))
+        if capability == (10, 3):
+            with pytest.raises(UsageError, match="--deterministic-moe"):
+                enabled.validate(context)
+        else:
+            enabled.validate(context)

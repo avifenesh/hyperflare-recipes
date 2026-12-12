@@ -263,7 +263,8 @@ def test_model_weights_load_and_loader_init_guards(monkeypatch):
         )
 
 
-def test_model_weights_load_allocates_and_shares_one_scale_scratch(monkeypatch):
+@pytest.mark.parametrize("ordered", [False, True])
+def test_model_weights_load_allocates_and_shares_one_scale_scratch(monkeypatch, ordered):
     import hyperflare_recipes.recipes.qwen38.decoder as decoder_mod
 
     mini_geometry = replace(QWEN4_35B_GEOMETRY, num_hidden_layers=2)
@@ -326,26 +327,33 @@ def test_model_weights_load_allocates_and_shares_one_scale_scratch(monkeypatch):
         "allocate_expert_scale_scratch",
         lambda device, *, shard, geometry: alloc_calls.append((device, shard.world_size, geometry)) or sentinel_scratch,
     )
-    monkeypatch.setattr(
-        decoder_mod.QwenMoeWeights,
-        "load",
-        classmethod(
-            lambda cls, loader, layer, *, scale_scratch=None, tiered_packer=None, include_replicated_shared=True: (
-                layer_scratches.append((layer, scale_scratch))
-                or SimpleNamespace(router=torch.zeros(1), shared=SimpleNamespace(gate=torch.zeros(1)))
-            )
-        ),
-    )
+
+    def load_experts(cls, loader, layer, *, scale_scratch=None, tiered_packer=None,
+                     include_replicated_shared=True, deterministic_output=False):
+        assert deterministic_output is ordered
+        layer_scratches.append((layer, scale_scratch))
+        return SimpleNamespace(router=torch.zeros(1), shared=SimpleNamespace(gate=torch.zeros(1)))
+
+    monkeypatch.setattr(decoder_mod.QwenMoeWeights, "load", classmethod(load_experts))
     monkeypatch.setattr(decoder_mod.VisionWeights, "load", classmethod(lambda cls, visual, loader: "vision"))
     monkeypatch.setattr(torch.cuda, "synchronize", lambda _dev: None)
 
     manifest = SimpleNamespace(geometry=mini_geometry, tensors={})
-    loaded = ModelWeights.load(manifest, torch.device("cuda:0"), expert_scale_compression="csf")
+    loaded = ModelWeights.load(manifest, torch.device("cuda:0"), expert_scale_compression="csf",
+                               deterministic_moe=ordered)
     assert len(loaded.layers) == 2
     assert len(alloc_calls) == 1
     assert loader_compressions == ["csf"]
     assert [layer for layer, _ in layer_scratches] == [0, 1]
     assert all(scratch is sentinel_scratch for _, scratch in layer_scratches)
+
+
+def test_qwen4_deterministic_moe_identity():
+    manifest = SimpleNamespace(headers_sha256="headers", metadata_sha256={"config.json": "cfg"})
+    base = PreparationConfig(parameters=replace(QWEN4_35B_RECIPE.parameters, speculation=None),
+                             geometry=QWEN4_35B_GEOMETRY, snapshot_budget_bytes=256 << 20)
+    ordered = replace(base, parameters=replace(base.parameters, deterministic_moe=True))
+    assert _identity(manifest, config=base) != _identity(manifest, config=ordered)
 
 
 def test_identity_changes_with_expert_scale_compression():

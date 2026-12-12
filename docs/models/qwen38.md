@@ -46,6 +46,14 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   with 15 zero pad rows into one `[E + 16, H]` `router_and_gate` projection per
   layer.
 - **Recipe-specific options (`Qwen38Parameters`):**
+  - `--deterministic-moe` asks b12x to reduce resident target expert outputs
+    in a repeatable order on SM120/121. The flag defaults to off. Enabling it
+    can cost throughput and changes rounding relative to atomic accumulation.
+    Repeatability checks cover Qwen4-35B-A3B NVFP4 on GB10 at fixed graph
+    shapes. Concurrent requests can still produce different tokens as the
+    scheduler changes prompt packing and decode batch sizes.
+    Draft computation, sampling settings and tensor-parallel collective
+    ordering are outside the scope of this option.
   - `--mixed-prefill`: captures mixed prompt/decode graphs (disabled by default;
     incompatible with `--force-moe-decode-a16`, `--enable-offload`, and
     `dflash2`).

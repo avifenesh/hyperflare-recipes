@@ -108,6 +108,15 @@ class Qwen38Parameters(RecipeParameters):
         offloaded_expert_bytes=67_947_724_800,
         default_predictor_model="qwen38",
     )
+    deterministic_moe: bool = param(
+        False,
+        flag="--deterministic-moe",
+        group="advanced options",
+        boolean_optional=True,
+        scope=ParameterScope.DEPLOYMENT,
+        help="request deterministic target expert reduction for fixed graph shapes on SM120/121",
+        status_label=lambda v: "deterministic target MoE" if v else None,
+    )
     force_moe_decode_a16: bool = param(
         False,
         flag="--force-moe-decode-a16",
@@ -184,6 +193,11 @@ class Qwen38Parameters(RecipeParameters):
                 raise UsageError(
                     "--expert-scale-compression cannot accompany --force-moe-decode-a16 with tiered MoE offload"
                 )
+        if self.deterministic_moe:
+            if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
+                raise UsageError("--deterministic-moe requires SM120/121 GPUs")
+            if self.tiered_moe_offload.enabled:
+                raise UsageError("--deterministic-moe requires resident experts")
         if self.force_moe_decode_a16:
             if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
                 raise UsageError("--force-moe-decode-a16 requires SM120/121 packed NVFP4 experts")

@@ -163,7 +163,8 @@ def test_rank_scratch_keeps_residuals_replicated_and_projects_local_heads(world)
 
 
 @pytest.mark.parametrize("reserve_sms", [0, 2])
-def test_qwen38_moe_forwards_reserve_sms(monkeypatch, reserve_sms):
+@pytest.mark.parametrize("ordered", [False, True])
+def test_qwen38_moe_forwards_reserve_sms(monkeypatch, reserve_sms, ordered):
     from types import SimpleNamespace
     from hyperflare_recipes.recipes.qwen38 import moe as qmoe
 
@@ -177,6 +178,7 @@ def test_qwen38_moe_forwards_reserve_sms(monkeypatch, reserve_sms):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
             captured["reserve_sms"] = kwargs.get("reserve_sms")
+            captured["routing"] = kwargs["routing"]
 
     monkeypatch.setattr(qmoe, "UnquantizedProjection", _StubOp)
     monkeypatch.setattr(qmoe, "PreparedRouter", _StubOp)
@@ -185,17 +187,21 @@ def test_qwen38_moe_forwards_reserve_sms(monkeypatch, reserve_sms):
 
     source = torch.empty((2048, 2560), dtype=torch.bfloat16, device="meta")
     scratch = qmoe.QwenMoeScratch.allocate(2048, "meta", intermediate=320)
-    weights = SimpleNamespace(
+    weights = qmoe.QwenMoeWeights(
         router=torch.empty((512, 2560), dtype=torch.bfloat16, device="meta"),
         experts=SimpleNamespace(num_experts=512, hidden_size=2560, intermediate_size=320),
         shared=SimpleNamespace(),
-        experts_a4_prefill=False,
+        experts_a4_prefill=False, deterministic_output=ordered,
     )
     qmoe.PreparedQwenMoe(
         source, weights, session=None, name="test.moe", scratch=scratch, prefill=True,
         reserve_sms=reserve_sms,
     )
     assert captured["reserve_sms"] == reserve_sms
+    if ordered:
+        assert captured["routing"].deterministic_output is True
+    else:
+        assert captured["routing"] is None
 
 
 def test_qwen38_moe_shard_source_geometry_and_validation(monkeypatch):
@@ -233,7 +239,7 @@ def test_qwen38_moe_shard_source_geometry_and_validation(monkeypatch):
     source = torch.empty((2048, 2560), dtype=torch.bfloat16, device="meta")
     shard_source = torch.empty((1024, 2560), dtype=torch.bfloat16, device="meta")
     scratch = qmoe.QwenMoeScratch.allocate(2048, "meta", intermediate=320)
-    weights = SimpleNamespace(
+    weights = qmoe.QwenMoeWeights(
         router=torch.empty((512, 2560), dtype=torch.bfloat16, device="meta"),
         experts=SimpleNamespace(num_experts=512, hidden_size=2560, intermediate_size=320),
         shared=SimpleNamespace(),
@@ -334,7 +340,7 @@ def test_qwen_geometry_ffn_shard_packing_and_moe_shard_source(
     scratch = qmoe.QwenMoeScratch.allocate(
         16, "meta", intermediate=intermediate, hidden_size=hidden_size, num_experts=num_experts, top_k=top_k,
     )
-    weights = SimpleNamespace(
+    weights = qmoe.QwenMoeWeights(
         router=torch.empty((num_experts, hidden_size), dtype=torch.bfloat16, device="meta"),
         experts=SimpleNamespace(num_experts=num_experts, hidden_size=hidden_size, intermediate_size=intermediate),
         shared=SimpleNamespace(),

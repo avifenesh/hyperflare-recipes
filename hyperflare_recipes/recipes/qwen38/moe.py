@@ -110,6 +110,7 @@ class QwenMoeWeights:
     experts_a4_prefill: bool = False
     shared_replicated: SharedExpertWeights | None = None
     router_and_gate: torch.Tensor | None = None
+    deterministic_output: bool = False
 
     @classmethod
     def load(
@@ -120,6 +121,7 @@ class QwenMoeWeights:
         scale_scratch=None,
         tiered_packer=None,
         include_replicated_shared: bool = True,
+        deterministic_output: bool = False,
     ) -> QwenMoeWeights:
         prefix = f"{TEXT_PREFIX}.layers.{layer}.mlp"
         router_name = f"{prefix}.gate.weight"
@@ -191,6 +193,7 @@ class QwenMoeWeights:
             experts,
             shared,
             experts_a4_prefill=loader.force_moe_decode_a16,
+            deterministic_output=deterministic_output,
             shared_replicated=shared_replicated,
             router_and_gate=router_and_gate,
         )
@@ -432,6 +435,7 @@ class PreparedQwenMoe:
         self.experts = PreparedRoutedExperts(source, weights.experts, self.router.ids,
             self.router.weights, self.routed_output, session=session, name=f"{name}.experts", workspace=workspace,
             router_plan=self.routing.plan, a4_prefill=prefill and weights.experts_a4_prefill,
+            routing=fused_moe.RoutingSpec(deterministic_output=True) if weights.deterministic_output else None,
             reserve_sms=reserve_sms)
         tokens = int(source.shape[0])
         self.supports_row_shard_a4 = bool(

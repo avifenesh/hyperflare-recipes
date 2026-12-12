@@ -100,6 +100,7 @@ class ModelWeights:
              *, progress: Callable[[str], None] | None = None,
              shard: TensorParallelShard = TensorParallelShard(0, 1),
              shard_hyperconnections: bool = False, force_moe_decode_a16: bool = False,
+             deterministic_moe: bool = False,
              expert_scale_compression: str | None = None,
              tiered_packer=None, include_replicated_row_shard: bool | None = None,
              steering_sidecar: str | None = None,
@@ -112,6 +113,8 @@ class ModelWeights:
         capability = torch.cuda.get_device_capability(device)
         if capability not in SUPPORTED_CAPABILITIES:
             raise ValueError(f"the Qwen recipe requires {SUPPORTED_ARCHITECTURES}")
+        if deterministic_moe and (capability not in ((12, 0), (12, 1)) or tiered_packer is not None):
+            raise ValueError("deterministic target MoE requires resident experts on SM120/121")
         if force_moe_decode_a16 and capability not in ((12, 0), (12, 1)):
             raise ValueError("force_moe_decode_a16 requires SM120/121 packed NVFP4 experts")
         if expert_scale_compression is not None:
@@ -222,6 +225,7 @@ class ModelWeights:
                     scale_scratch=scale_scratch,
                     tiered_packer=tiered_packer,
                     include_replicated_shared=(layer >= 1 and load_replicated_row_shard),
+                    deterministic_output=deterministic_moe,
                 )
                 module = tree.get_submodule(f"{prefix}.mlp")
                 module.gate.weight = torch.nn.Parameter(moe.router, requires_grad=False)

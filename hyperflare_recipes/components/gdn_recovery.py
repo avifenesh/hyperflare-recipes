@@ -188,7 +188,7 @@ def _verify(Mixed, A, B, ALog, DtBias, State, Starts, Slots, NumSeqs, Output, De
                     value = tl.load(Mixed + token * mixed_stride + 2 * KEY_HEADS * 128 + head * 128 + rows).to(tl.float32)
                     state = state * decay
                     delta = (value - tl.sum(state * k[None, :], 1)) * beta
-                    state = state + delta[:, None] * k[None, :]
+                    state = tl.fma(delta[:, None], k[None, :], state)
                     output = tl.sum(state * q[None, :], 1)
                     tl.store(Output + token * (VALUE_HEADS * 128) + head * 128 + rows, output.to(tl.bfloat16))
                     if not IN_PLACE:
@@ -246,8 +246,10 @@ def _commit(State, LayerOffsets, Delta, KeyRecords, Decay, Slots, Counts, NumSeq
             k0 = tl.load(KeyRecords + k_base * 128 + keys, eviction_policy="evict_last")
             delta0 = tl.load(Delta + d_base * 128 + rows, eviction_policy="evict_last")
             decay0 = tl.load(Decay + d_base, eviction_policy="evict_last")
+            # Verification rounds the decayed state before computing delta. Fuse the
+            # correction explicitly so replay cannot contract the decay instead.
             state = state * decay0
-            state = state + delta0[:, None] * k0[None, :]
+            state = tl.fma(delta0[:, None], k0[None, :], state)
             position = 1
             while position + 1 < limit:
                 ka = tl.load(KeyRecords + (k_base + position) * 128 + keys, eviction_policy="evict_last")
@@ -257,16 +259,16 @@ def _commit(State, LayerOffsets, Delta, KeyRecords, Decay, Slots, Counts, NumSeq
                 db = tl.load(Delta + (d_base + position + 1) * 128 + rows, eviction_policy="evict_last")
                 gb = tl.load(Decay + d_base + position + 1, eviction_policy="evict_last")
                 state = state * ga
-                state = state + da[:, None] * ka[None, :]
+                state = tl.fma(da[:, None], ka[None, :], state)
                 state = state * gb
-                state = state + db[:, None] * kb[None, :]
+                state = tl.fma(db[:, None], kb[None, :], state)
                 position += 2
             if position < limit:
                 k = tl.load(KeyRecords + (k_base + position) * 128 + keys, eviction_policy="evict_last")
                 delta = tl.load(Delta + (d_base + position) * 128 + rows, eviction_policy="evict_last")
                 decay = tl.load(Decay + d_base + position, eviction_policy="evict_last")
                 state = state * decay
-                state = state + delta[:, None] * k[None, :]
+                state = tl.fma(delta[:, None], k[None, :], state)
             tl.store(ptrs, state)
 
 

@@ -167,6 +167,36 @@ def test_single_token_rounds_advance_committed_state_in_place(lengths):
             assert torch.equal(state[slot], initial[slot])
 
 
+def test_recorded_token_commits_the_exact_in_place_state():
+    """Isolate state replay from differences in multi-token input preparation."""
+    from hyperflare_recipes.components.gdn_recovery import GDNLayerRecords, PreparedGDNCommit
+    from hyperflare_recipes.components.recurrent import DeltaMetadata
+
+    case = _case((1,), packed_inputs=True)
+    device = case["initial"].device
+    metadata = DeltaMetadata.allocate(1, device, verification_columns=1)
+    metadata.query_start_loc[1] = 1
+    metadata.state_indices[0, 0] = 1
+    metadata.num_seqs.fill_(1)
+    metadata.num_tokens.fill_(1)
+    case["metadata"] = metadata
+    initial = case["initial"][:2]
+    _, direct = _backing(initial)
+    backing, replayed = _backing(initial)
+    records = GDNLayerRecords.allocate((3,), 1, device, key_heads=KEY_HEADS, value_heads=VALUE_HEADS)
+    counts = torch.ones(1, dtype=torch.int32, device=device)
+    commit = PreparedGDNCommit(backing, {3: replayed}, records, metadata, counts,
+                               key_heads=KEY_HEADS, value_heads=VALUE_HEADS)
+
+    expected = _recurrence(case, direct, None)
+    actual = _recurrence(case, replayed, records[3])
+    assert torch.equal(replayed, initial)
+    assert not torch.equal(direct, initial)
+    assert torch.equal(actual, expected)
+    commit()
+    torch.testing.assert_close(replayed, direct, rtol=0, atol=0)
+
+
 def test_compilation_sees_every_recovery_store():
     """Forward compilation keeps a user kernel only for the operands its stores reach."""
     from torch._higher_order_ops.triton_kernel_wrap import get_mutated_tensors, kernel_side_table

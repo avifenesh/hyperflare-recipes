@@ -40,6 +40,7 @@ from hyperflare_recipes.parameters import (
     NativeDenseActivationsParameters,
     mxfp8_packed_bytes,
     OnlineMXFP8Parameters,
+    PackedPrefillParameters,
     StreamOverlapParameters,
     TieredMoeOffloadParameters,
 )
@@ -113,6 +114,7 @@ class Qwen38Parameters(RecipeParameters):
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
+    packed_prefill: PackedPrefillParameters = PackedPrefillParameters()
     expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters()
     online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters(
         requires_speculation=True,
@@ -182,6 +184,13 @@ class Qwen38Parameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if self.packed_prefill.enabled:
+            if self.speculation is not None or (
+                self.vision is not None and self.vision.effective_image_concurrency(self.max_concurrency)
+            ):
+                raise UsageError("--packed-prefill requires --no-mtp and --language-model-only")
+            if context.world_size not in (None, 1):
+                raise UsageError("packed Qwen prefill requires a single rank")
         geometry = _geometry_for_context(context)
         if (context.checkpoint is not None and context.checkpoint.context is not None
                 and context.checkpoint.context > geometry.max_position_embeddings

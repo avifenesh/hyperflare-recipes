@@ -15,6 +15,11 @@ from typing import NamedTuple
 import torch
 
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+from hyperflare_recipes.components.packed_prefill import (
+    packed_prefill_graph_name,
+    packed_prefill_shapes as catalog_packed_prefill_shapes,
+    require_packed_prefill_support,
+)
 from hyperflare_recipes.components.prompt_logprobs import (
     PreparedScoredPrefill,
     PromptScoring,
@@ -86,6 +91,7 @@ from .decoder import (
     DecoderScratch,
     ModelWeights,
     PreparedDecoder,
+    PreparedDecoderForward,
 )
 from .decoder_state import DecoderInputs, PreparedDecoderState, PreparedResume
 from .maintenance import PreparedMaintenance
@@ -190,6 +196,12 @@ class PreparationConfig(BasePreparationConfig):
     def __post_init__(self):
         if not isinstance(self.parameters, Qwen38Parameters):
             raise TypeError("Qwen3.8 PreparationConfig requires Qwen38Parameters")
+        if self.parameters.packed_prefill.enabled:
+            require_packed_prefill_support(True)
+            if self.mtp or self.image_concurrency or len(self.devices or (self.device,)) != 1:
+                raise ValueError("packed prefill requires a single text-only rank without MTP")
+            if not self.packed_prefill_shapes:
+                raise ValueError("no packed prefill shape fits the configured concurrency and chunk")
         if self.mtp_only and (not self.mtp
                 or max(self.speculative_widths, default=1) <= 1 or self.speculative_fixed_width == 1):
             raise ValueError("--mtp-only requires enabled learned speculation with positive draft depth")
@@ -375,6 +387,16 @@ class PreparationConfig(BasePreparationConfig):
         from ignition.components.capacity import speculative_shapes
 
         return speculative_shapes(self.max_active, self.speculative_widths, self.speculative_token_capacity)
+
+    @property
+    def packed_prefill_shapes(self) -> tuple[tuple[int, int, int], ...]:
+        # Full-width backing bounds the sum of all per-lane query lengths.
+        return tuple((batch, width, packed) for batch, width, packed in catalog_packed_prefill_shapes(
+            enabled=self.parameters.packed_prefill.enabled,
+            max_active=self.max_active,
+            request_capacity=self.request_capacity,
+            prefill_chunk_size=self.prefill_chunk_size,
+        ) if packed == batch * width)
 
     @property
     def prefill_capacities(self) -> tuple[int, ...]:
@@ -1000,6 +1022,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                                               + 4 * len(config.batch_capacities))
                        + (len(config.batch_capacities) if False in graph_modes else 0)
                        + (len(config.speculative_round_shapes) if config.mtp else 0)
+                       + len(config.packed_prefill_shapes)
                        + len(config.mixed_shapes))
         with phase(progress, "Construct graph catalog", total=graph_count) as stage:
             def add(name, function, kind, batch, tokens, fields, *, enabled=None, prefill_capacity=0,
@@ -1088,7 +1111,6 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                                 if has_mtp:
                                     forward.functional(session=session)
                             else:
-                                from .decoder import PreparedDecoderForward
                                 decoder.functional(session=session)
                                 decoder.release_outputs()
                                 forward = PreparedDecoderForward(decoder)
@@ -1099,6 +1121,24 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                                 capacity if mode == "prefill" else 1,
                                 fields, enabled=enabled)
                             decoders.append(decoder)
+
+                for batch, width, packed in config.packed_prefill_shapes:
+                    name = packed_prefill_graph_name(batch, width, packed)
+                    metadata = PreparedDecoderState(
+                        inputs, requests, state, tokens=packed, rows=batch, mode="prefill",
+                        maintain_draft_state=False, packed_width=width,
+                    )
+                    decoder = PreparedDecoder(
+                        weights, scratch.rows(packed, batch), metadata, cache, rotary, table, workspaces,
+                        completion, frame, sequence, session=session, name=name, max_cache_pages=planned_pages,
+                        sampling_workspace=sampling_workspace, result_runtime=result_collective,
+                        scoring=None, sample=True, **collectives,
+                    )
+                    decoder.functional(session=session)
+                    decoder.release_outputs()
+                    add(name, PreparedDecoderForward(decoder), "terminal_prefill", batch, width,
+                        forward_fields, enabled=False, packed_token_capacity=packed)
+                    decoders.append(decoder)
 
             if speculation is not None:
                 fields = (*inputs.buffers(), "sampling_grammar_mask",

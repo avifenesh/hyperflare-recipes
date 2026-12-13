@@ -17,7 +17,6 @@ import torch
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
 from hyperflare_recipes.components.packed_prefill import (
     packed_prefill_graph_name,
-    packed_prefill_shapes as catalog_packed_prefill_shapes,
     require_packed_prefill_support,
 )
 from hyperflare_recipes.components.prompt_logprobs import (
@@ -384,13 +383,7 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def packed_prefill_shapes(self) -> tuple[tuple[int, int, int], ...]:
-        # Full-width backing bounds the sum of all per-lane query lengths.
-        return tuple((batch, width, packed) for batch, width, packed in catalog_packed_prefill_shapes(
-            enabled=self.parameters.packed_prefill.enabled,
-            max_active=self.max_active,
-            request_capacity=self.request_capacity,
-            prefill_chunk_size=self.prefill_chunk_size,
-        ) if packed == batch * width)
+        return self.parameters.packed_prefill_shapes
 
     @property
     def prefill_capacities(self) -> tuple[int, ...]:
@@ -1180,23 +1173,24 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                                 fields, enabled=enabled)
                             decoders.append(decoder)
 
-                for batch, width, packed in config.packed_prefill_shapes:
-                    name = packed_prefill_graph_name(batch, width, packed)
-                    metadata = PreparedDecoderState(
-                        inputs, requests, state, tokens=packed, rows=batch, mode="prefill",
-                        maintain_draft_state=False, packed_width=width,
-                    )
-                    decoder = PreparedDecoder(
-                        weights, scratch.rows(packed, batch), metadata, cache, rotary, table, workspaces,
-                        completion, frame, sequence, session=session, name=name, max_cache_pages=planned_pages,
-                        sampling_workspace=sampling_workspace, result_runtime=result_collective,
-                        scoring=None, sample=True, **collectives,
-                    )
-                    decoder.functional(session=session)
-                    decoder.release_outputs()
-                    add(name, PreparedDecoderForward(decoder), "terminal_prefill", batch, width,
-                        forward_fields, enabled=False, packed_token_capacity=packed)
-                    decoders.append(decoder)
+            packed_fields = (*inputs.buffers(), "sampling_grammar_mask")
+            for batch, width, packed in config.packed_prefill_shapes:
+                name = packed_prefill_graph_name(batch, width, packed)
+                metadata = PreparedDecoderState(
+                    inputs, requests, state, tokens=packed, rows=batch, mode="prefill",
+                    maintain_draft_state=False, packed_width=width,
+                )
+                decoder = PreparedDecoder(
+                    weights, scratch.rows(packed, batch), metadata, cache, rotary, table, workspaces,
+                    completion, frame, sequence, session=session, name=name, max_cache_pages=planned_pages,
+                    sampling_workspace=sampling_workspace, result_runtime=result_collective,
+                    scoring=None, sample=True, **collectives,
+                )
+                decoder.functional(session=session)
+                decoder.release_outputs()
+                add(name, PreparedDecoderForward(decoder), "terminal_prefill", batch, width,
+                    packed_fields, enabled=False, packed_token_capacity=packed)
+                decoders.append(decoder)
 
             if speculation is not None:
                 fields = (*inputs.buffers(), "sampling_grammar_mask",

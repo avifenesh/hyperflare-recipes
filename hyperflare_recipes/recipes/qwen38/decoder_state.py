@@ -66,8 +66,8 @@ def _validate_packed(Slots, Epochs, Live, Lengths, Generation, Status, Error, Pe
 @triton.jit
 def _validate(Slots, Epochs, Live, Lengths, Generation, Status, Error, Pending, Consumed,
               ROWS: tl.constexpr, TOKENS: tl.constexpr, CONTEXT: tl.constexpr,
-              CONSUMED_STRIDE: tl.constexpr, PREFILL: tl.constexpr, SLOTS: tl.constexpr = 4):
-    if tl.constexpr(PREFILL and ROWS > 1):
+              CONSUMED_STRIDE: tl.constexpr, PREFILL: tl.constexpr, SLOTS: tl.constexpr, PACKED: tl.constexpr):
+    if PACKED:
         _validate_packed(Slots, Epochs, Live, Lengths, Generation, Status, Error, Pending, Consumed,
                          ROWS, TOKENS, CONTEXT, CONSUMED_STRIDE, SLOTS)
         return
@@ -335,7 +335,7 @@ class PreparedDecoderState:
             (inputs.row_slot_ids, inputs.row_generations, inputs.live_rows, inputs.query_lengths,
              requests.generation, requests.status, requests.error_code, requests.pending_token,
              requests.consumed_tokens, rows, packed_width or tokens, inputs.page_tables.shape[1] * 64,
-             requests.consumed_tokens.stride(0), mode == "prefill", requests.capacity),
+             requests.consumed_tokens.stride(0), mode == "prefill", requests.capacity, packed_width is not None),
             (1 if packed_width is not None else requests.capacity, 1, 1))
         self.ple = PLEMetadata(inputs.token_ids[:tokens], self.gdn.query_start_loc,
             self.token_state.history, self.gdn.convolution_slots, self.gdn.fresh,

@@ -274,6 +274,17 @@
     complete speculative rounds against full checkpoint columns. See
     NVIDIA/hyperflare-inference/docs/mtp-design.md.
 
+[ ] Qualify packed terminal prefill on Qwen3.8-Flash-Next with a TP1
+    text-only export and no speculation. Compare singleton and packed
+    logits, state and one decode step across partial batches and page
+    boundaries. Repeat the Qwen4-35B-A3B NVFP4 serving comparison on
+    the standalone recipe at matched settings and report TTFT and throughput.
+
+[ ] Extend qualify/graph_execution.py to replay text-only Qwen exports
+    without vision inputs. Exercise packed terminal prefill separately
+    from singleton graphs, including a partial batch and a continuation
+    across a KV page followed by decode.
+
 [ ] Qualify Qwen3.8 Flash at TP4 end to end: export and native serving through
     flare run. See docs/models/qwen38.md.
 

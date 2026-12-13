@@ -54,8 +54,17 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
     TP1, `--language-model-only`, `--no-mtp` and a chunk large enough for a full
     batch. At concurrency 64 with a 4,096-token chunk, the catalog adds batches
     of 4, 8 and 16. Singleton and scored prefill retain their ordinary graphs.
-    Serving measurements cover Qwen4-35B-A3B NVFP4 on GB10. Numerical parity
-    across batch shapes and Qwen3.8-Flash-Next serving remain unverified.
+    The recipe keeps only shared catalog entries with storage for every
+    lane at full width. The CLI rejects settings with no eligible entry.
+    On GB10, Qwen4-35B-A3B NVFP4 replay covered unequal lengths, inactive
+    lanes and continuations after 63 and 4,096 tokens. With ordered expert
+    reductions for diagnosis, one and several live rows in the same packed
+    graph matched for all 13 requests. Ordinary singleton prefill logits
+    differed by up to 3.33% relative L2 with the single-row final layer
+    and matched when that optimization was disabled for comparison. The
+    next decode logits matched with equal input tokens. Default reductions
+    vary across repeated singleton launches. Generated tokens can differ.
+    Qwen3.8-Flash-Next packed serving remains unverified.
   - `--mixed-prefill`: captures mixed prompt/decode graphs (disabled by default;
     incompatible with `--force-moe-decode-a16`, `--enable-offload`, and
     `dflash2`).

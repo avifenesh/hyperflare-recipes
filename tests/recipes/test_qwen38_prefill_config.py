@@ -198,3 +198,6 @@ def test_packed_prefill_cli_requires_text_only_and_no_speculation():
     with pytest.raises(UsageError, match="--packed-prefill"):
         parameters("--no-mtp")
     assert parameters("--no-mtp", "--language-model-only").packed_prefill.enabled
+    for flag, value in (("--max-concurrency", "1"), ("--prefill-chunk-size", "128")):
+        with pytest.raises(UsageError, match="no packed prefill shape"):
+            parameters("--no-mtp", "--language-model-only", flag, value)

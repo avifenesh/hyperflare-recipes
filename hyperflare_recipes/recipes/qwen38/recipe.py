@@ -216,6 +216,18 @@ class Qwen38Parameters(RecipeParameters):
             self.tiered_moe_offload.enabled and self.max_concurrency <= 4 and spec.graph_budget is None
         ))
 
+    @property
+    def packed_prefill_shapes(self) -> tuple[tuple[int, int, int], ...]:
+        from hyperflare_recipes.components.packed_prefill import packed_prefill_shapes
+
+        # Full-width backing bounds the sum of all per-lane query lengths.
+        return tuple(shape for shape in packed_prefill_shapes(
+            enabled=self.packed_prefill.enabled,
+            max_active=self.max_concurrency,
+            request_capacity=self.max_concurrency,
+            prefill_chunk_size=self.prefill_chunk,
+        ) if shape[2] == shape[0] * shape[1])
+
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
         if self.packed_prefill.enabled:
@@ -225,6 +237,8 @@ class Qwen38Parameters(RecipeParameters):
                 raise UsageError("--packed-prefill requires --no-mtp and --language-model-only")
             if context.world_size not in (None, 1):
                 raise UsageError("packed Qwen prefill requires a single rank")
+            if not self.packed_prefill_shapes:
+                raise UsageError("no packed prefill shape fits the configured concurrency and chunk")
         geometry = _geometry_for_context(context)
         if (context.checkpoint is not None and context.checkpoint.context is not None
                 and context.checkpoint.context > geometry.max_position_embeddings

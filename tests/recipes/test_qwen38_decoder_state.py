@@ -177,44 +177,47 @@ def test_packed_prefill_slot_mapping_and_endpoints():
         step()
     stream.synchronize()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        step()
-    inputs.page_tables.copy_(torch.arange(16, device=device).view(4, 4))
-    inputs.live_rows.fill_(3)
-    pool.last_hidden[2].fill_(11)
-    for i, (slot, count, offset) in enumerate(((2, 65, 0), (0, 128, 65), (3, 7, 193))):
-        tokens = list(range(1000 + offset, 1000 + offset + count))
-        requests.admit(slot, RequestAdmission(11 + slot, 9), tokens)
-        inputs.row_slot_ids[i] = slot
-        inputs.row_generations[i] = 11 + slot
-        inputs.query_lengths[i] = count
-        inputs.token_ids[offset:offset + count].copy_(torch.tensor(tokens, device=device))
-    graph.replay()
-    assert pool.consumed_tokens[1:5, 0].tolist() == [128, 0, 65, 7]
-    assert pool.last_hidden[1:5, 0].tolist() == [192, 11, 64, 199]
-    assert sample[:, 0].tolist() == [64, 192, 199, 0]
-    assert mapping[:200].tolist() == list(range(512, 577)) + list(range(128)) + list(range(768, 775))
-    assert pool.ple_history[3].tolist() == [1063, 1064]
-    assert pool.ple_history[1].tolist() == [1191, 1192]
-    assert pool.ple_history[4].tolist() == [1198, 1199]
+    try:
+        with torch.cuda.graph(graph):
+            step()
+        inputs.page_tables.copy_(torch.arange(16, device=device).view(4, 4))
+        inputs.live_rows.fill_(3)
+        pool.last_hidden[2].fill_(11)
+        for i, (slot, count, offset) in enumerate(((2, 65, 0), (0, 128, 65), (3, 7, 193))):
+            tokens = list(range(1000 + offset, 1000 + offset + count))
+            requests.admit(slot, RequestAdmission(11 + slot, 9), tokens)
+            inputs.row_slot_ids[i] = slot
+            inputs.row_generations[i] = 11 + slot
+            inputs.query_lengths[i] = count
+            inputs.token_ids[offset:offset + count].copy_(torch.tensor(tokens, device=device))
+        graph.replay()
+        assert pool.consumed_tokens[1:5, 0].tolist() == [128, 0, 65, 7]
+        assert pool.last_hidden[1:5, 0].tolist() == [192, 11, 64, 199]
+        assert sample[:, 0].tolist() == [64, 192, 199, 0]
+        assert mapping[:200].tolist() == list(range(512, 577)) + list(range(128)) + list(range(768, 775))
+        assert pool.ple_history[3].tolist() == [1063, 1064]
+        assert pool.ple_history[1].tolist() == [1191, 1192]
+        assert pool.ple_history[4].tolist() == [1198, 1199]
 
-    # Continue across a page boundary with two short tails and a one-token row.
-    inputs.query_lengths[:3].copy_(torch.tensor([1, 3, 61], device=device))
-    inputs.token_ids[:65].copy_(torch.arange(3000, 3065, device=device))
-    graph.replay()
-    assert pool.consumed_tokens[1:5, 0].tolist() == [131, 0, 66, 68]
-    assert pool.ple_history[3].tolist() == [1064, 3000]
-    assert pool.ple_history[1].tolist() == [3002, 3003]
-    assert pool.ple_history[4].tolist() == [3063, 3064]
-    assert mapping[:65].tolist() == [577, 128, 129, 130] + list(range(775, 836))
+        # Continue across a page boundary with two short tails and a one-token row.
+        inputs.query_lengths[:3].copy_(torch.tensor([1, 3, 61], device=device))
+        inputs.token_ids[:65].copy_(torch.arange(3000, 3065, device=device))
+        graph.replay()
+        assert pool.consumed_tokens[1:5, 0].tolist() == [131, 0, 66, 68]
+        assert pool.ple_history[3].tolist() == [1064, 3000]
+        assert pool.ple_history[1].tolist() == [3002, 3003]
+        assert pool.ple_history[4].tolist() == [3063, 3064]
+        assert mapping[:65].tolist() == [577, 128, 129, 130] + list(range(775, 836))
 
-    # A stale middle upload must leave its replacement and all committed state intact.
-    inputs.row_generations[1] -= 1
-    inputs.token_ids[:65].fill_(999)
-    graph.replay()
-    assert requests.status.tolist() == [1, 0, 3, 3]
-    assert requests.error_code.tolist() == [0, 0, 32, 32]
-    assert pool.consumed_tokens[1:5, 0].tolist() == [131, 0, 66, 68]
-    assert pool.ple_history[4].tolist() == [3063, 3064]
-    assert pool.last_hidden[1:5, 0].tolist() == [3, 11, 0, 64]
-    assert sample[:, 0].tolist() == [0, 0, 0, 0]
+        # A stale middle upload must leave its replacement and all committed state intact.
+        inputs.row_generations[1] -= 1
+        inputs.token_ids[:65].fill_(999)
+        graph.replay()
+        assert requests.status.tolist() == [1, 0, 3, 3]
+        assert requests.error_code.tolist() == [0, 0, 32, 32]
+        assert pool.consumed_tokens[1:5, 0].tolist() == [131, 0, 66, 68]
+        assert pool.ple_history[4].tolist() == [3063, 3064]
+        assert pool.last_hidden[1:5, 0].tolist() == [3, 11, 0, 64]
+        assert sample[:, 0].tolist() == [0, 0, 0, 0]
+    finally:
+        graph.reset()

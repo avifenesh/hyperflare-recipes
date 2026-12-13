@@ -219,6 +219,30 @@ class Qwen38Parameters(RecipeParameters):
             self.tiered_moe_offload.enabled and self.max_concurrency <= 4 and spec.graph_budget is None
         ))
 
+    @property
+    def speculative_round_shapes(self) -> tuple[tuple[int, int, int], ...]:
+        spec = self.speculation
+        if spec is None:
+            return ()
+        from ignition.components.capacity import parallel_speculative_shapes, speculative_shapes
+
+        slots = self.max_concurrency
+        capacity = spec.effective_token_capacity(slots)
+        if self.packed_verification:
+            return parallel_speculative_shapes(
+                slots, spec.widths, capacity, spec.effective_graph_budget(slots), fixed_width=spec.fixed_width,
+            )
+        return tuple((b, w, b * w) for b, w in speculative_shapes(slots, spec.widths, capacity))
+
+    @property
+    def separate_token_capacity(self) -> int:
+        """Largest standalone prefill, decode or verification graph, excluding mixed graphs."""
+        if self.speculation is None:
+            from ignition.components.capacity import request_capacity
+
+            return max(self.prefill_chunk, request_capacity(self.max_concurrency))
+        return max(self.prefill_chunk, max(p for _, _, p in self.speculative_round_shapes))
+
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
         geometry = _geometry_for_context(context)
@@ -606,10 +630,10 @@ class Qwen4Parameters(Qwen38Parameters):
             return size
         g = QWEN4_35B_GEOMETRY
         if self.tether_ple:
-            # The second channel shares the table but needs its own rows, scales and INT64 hashes.
-            rows = max(self.prefill_chunk, self.speculation.effective_token_capacity(self.max_concurrency))
+            # Helios validates every table against the largest packed graph,
+            # even when the draft lookup needs only one row per request.
             fp8 = isinstance(context.checkpoint, Qwen38Checkpoint) and context.checkpoint.fp8_ple
-            size += g.ple_staging_bytes(rows, fp8=fp8)
+            size += g.ple_staging_bytes(self.separate_token_capacity, fp8=fp8)
         if self.draft_quantization.draft_head_quantization == "nvfp4":
             # TP1 has 128-aligned vocabulary rows, one scale per 16 values and one FP32 gain.
             size += g.vocab_size * (g.hidden_size // 2 + g.hidden_size // 16) + 4

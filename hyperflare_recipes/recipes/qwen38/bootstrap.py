@@ -331,8 +331,7 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def token_capacity(self):
-        return max(self.prefill_chunk_size,
-                   max((p for _, _, p in self.speculative_round_shapes), default=0) if self.mtp else self.request_capacity,
+        return max(self.parameters.separate_token_capacity,
                    max((p + (b - 1) * w for _, b, w, p in self.mixed_shapes), default=0))
 
     @property
@@ -353,23 +352,7 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def speculative_round_shapes(self) -> tuple[tuple[int, int, int], ...]:
-        if not self.mtp:
-            return ()
-        if self.packed_verification:
-            from ignition.components.capacity import parallel_speculative_shapes
-
-            return parallel_speculative_shapes(
-                self.max_active,
-                self.speculative_widths,
-                self.speculative_token_capacity,
-                self.speculative_graph_budget,
-                fixed_width=self.speculative_fixed_width,
-            )
-        from ignition.components.capacity import speculative_shapes
-
-        return tuple((b, w, b * w) for b, w in speculative_shapes(
-            self.max_active, self.speculative_widths, self.speculative_token_capacity,
-        ))
+        return self.parameters.speculative_round_shapes
 
     @property
     def speculative_shapes(self) -> tuple[tuple[int, int], ...]:

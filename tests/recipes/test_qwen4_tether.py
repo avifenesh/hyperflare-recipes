@@ -60,6 +60,42 @@ def test_tether_incompatible_checkpoint(bad):
         config(**bad)
 
 
+@pytest.mark.parametrize("option, module", [
+    ("use_gdn_state_readout", "gdn_attn"),
+    ("use_dynamic_conv", "attention_conv"),
+    ("use_dynamic_conv", "mlp_conv"),
+])
+def test_tether_rejects_weights_for_disabled_layers(option, module):
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.components.tether_weights import validate_tether_metadata
+
+    manifest = SimpleNamespace(tensors={f"layers.1.{module}.weight": None})
+    with pytest.raises(ValueError, match=option):
+        validate_tether_metadata(manifest, config(**{option: False}))
+
+
+def test_tether_ple_lookup_planes():
+    import torch
+
+    from hyperflare_recipes.recipes.qwen38.tether import _tether_lookup_planes
+
+    weight = torch.empty(16, 128, dtype=torch.uint8)
+    scales = torch.empty(16, 16, dtype=torch.uint8)
+    scale = torch.ones(1)
+    fp8, nvfp4 = "fp8_e4m3_per_tensor", "nvfp4_group16"
+    w, s, s2 = _tether_lookup_planes(fp8, weight, None, scale)
+    assert w.dtype == torch.float8_e4m3fn and w.data_ptr() == weight.data_ptr()
+    assert s is scale and s2 is None
+    w, s, s2 = _tether_lookup_planes(nvfp4, weight, scales, scale)
+    assert w is weight and s2 is scale
+    assert s.dtype == torch.float8_e4m3fn and s.data_ptr() == scales.data_ptr()
+    for mode, group, gain in ((fp8, scales, scale), (fp8, None, None),
+                              (nvfp4, None, scale), (nvfp4, scales, None), ("unknown", None, scale)):
+        with pytest.raises(ValueError, match="lookup planes"):
+            _tether_lookup_planes(mode, weight, group, gain)
+
+
 def test_tether_cli(tmp_path):
     import torch
     from safetensors.torch import save_file
@@ -150,14 +186,24 @@ def test_tether_native_head_accounting_and_incomplete_snapshot(tmp_path):
 
 
 @pytest.mark.parametrize("fp8, bytes_per_token", [(False, 1280), (True, 2176)])
-def test_tether_ple_staging_cost(fp8, bytes_per_token):
+@pytest.mark.parametrize("slots, chunk, packed, rows", [
+    (32, 4096, True, 4096),
+    (2, 64, True, 64),
+    (32, 64, True, 128),
+    (32, 64, False, 128),
+])
+def test_tether_ple_staging_cost(tmp_path, fp8, bytes_per_token, slots, chunk, packed, rows):
+    from hyperflare_recipes.recipes.qwen38.bootstrap import PreparationConfig
     from hyperflare_recipes.recipes.qwen38.recipe import Qwen38Checkpoint
 
     checkpoint = Qwen38Checkpoint(**vars(RECIPE.checkpoints[0]), fp8_ple=fp8)
     base = RECIPE.parameters
-    off = replace(base, speculation=replace(base.speculation, method="tether"))
+    spec = replace(base.speculation, method="tether", draft_tokens=7, packed_verification=packed)
+    off = replace(base, max_concurrency=slots, prefill_chunk=chunk, speculation=spec)
     on = replace(off, tether_ple=True)
-    expected = on.prefill_chunk * bytes_per_token
+    config = PreparationConfig(parameters=on, geometry=G, draft_snapshot=tmp_path)
+    assert config.token_capacity == rows
+    expected = rows * bytes_per_token
     assert RECIPE.weights_bytes(checkpoint, 1, on) - RECIPE.weights_bytes(checkpoint, 1, off) == expected
 
 

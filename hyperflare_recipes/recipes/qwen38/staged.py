@@ -696,7 +696,7 @@ class _StemLayer0PleStage:
         self.ple.publish_lookahead(ple_meta)
         self.ple.embedding_lookup.publish(ple_meta)
         if self.tether_ple_inactive is not None:
-            self.tether_ple_inactive.publish()
+            self.tether_ple_inactive.publish(self.tokens)
         embedding = self.embedding(token_ids=ple_meta.token_ids, num_rows=gdn.num_tokens)
         if self.tiered_moe is not None:
             self.tiered_moe.embed_prefetch(embedding, gdn.num_tokens)

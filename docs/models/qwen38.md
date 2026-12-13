@@ -134,6 +134,11 @@ can change its proposals. The optional `--draft-head-quantization nvfp4` builds 
 separate proposal head from BF16 or checkpoint-native MXFP8. The target
 keeps its verification head. `--tether-ple` enables the trained n-gram
 projection and a second embedding request channel over the target table.
+Helios requires both channels to hold the largest graph. A Tether draft
+publishes one lookup per request and marks the remaining tokens in the
+graph inactive. Prefill and width-one decode mark the entire graph inactive
+on that channel. Both channels signal completion on every graph that uses
+the table.
 
 For the [Tether v4 checkpoint](https://huggingface.co/Avifenesh/Qwen4-35B-A3B-Tether)
 and a local Qwen4-35B-A3B NVFP4 target snapshot in `TARGET`, run

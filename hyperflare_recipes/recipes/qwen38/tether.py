@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 from types import SimpleNamespace
 
 import torch
@@ -25,7 +26,6 @@ from hyperflare_recipes.components.tether import (
     PreparedTetherDraft,
     TetherScratch,
 )
-from ignition.components.ngram_delivery import _ple_lookup_planes
 from ignition.components.readiness import PreparedReadinessWait, wait_for_readiness
 from ignition.preparation.storage_views import MappedHostAllocation
 from ignition.preparation.tuning import declare
@@ -45,8 +45,9 @@ def _tether_ple_hash_publish_kernel(
     offsets_ptr,
     hashes_out_ptr,
     mailbox_ptr,
-    clear_rows,
+    request_items,
     eos_id,
+    TAIL_BLOCK: tl.constexpr,
     B_SZ: tl.constexpr,
     HEADS_PER_NGRAM: tl.constexpr,
 ):
@@ -54,44 +55,45 @@ def _tether_ple_hash_publish_kernel(
     TOTAL_HEADS: tl.constexpr = 2 * HEADS_PER_NGRAM
     h_offs = tl.arange(0, HEADS_PER_NGRAM)
 
-    if row < B_SZ:
-        is_act = tl.load(active_ptr + row) != 0
-        if is_act:
-            p2 = tl.load(hist_ptr + row * 2 + 0).to(tl.int64)
-            p1 = tl.load(hist_ptr + row * 2 + 1).to(tl.int64)
-            c0 = tl.load(bonus_ids_ptr + row).to(tl.int64)
-            eff_p1 = p1
-            eff_p2 = tl.where(p1 == eos_id, eos_id, p2)
+    # The target verifies up to several tokens per request. Distribute its
+    # extra mailbox slots over the draft rows without touching unused hashes.
+    if TAIL_BLOCK > 0:
+        tail = B_SZ * TOTAL_HEADS + row * TAIL_BLOCK + tl.arange(0, TAIL_BLOCK)
+        tl.store(mailbox_ptr + tail, -1, mask=tail < request_items)
 
-            m0 = tl.load(mult_ptr + 0).to(tl.int64)
-            m1 = tl.load(mult_ptr + 1).to(tl.int64)
-            m2 = tl.load(mult_ptr + 2).to(tl.int64)
-            mix2 = (c0 * m0) ^ (eff_p1 * m1)
-            mix3 = mix2 ^ (eff_p2 * m2)
+    is_act = tl.load(active_ptr + row) != 0
+    if is_act:
+        p2 = tl.load(hist_ptr + row * 2 + 0).to(tl.int64)
+        p1 = tl.load(hist_ptr + row * 2 + 1).to(tl.int64)
+        c0 = tl.load(bonus_ids_ptr + row).to(tl.int64)
+        eff_p1 = p1
+        eff_p2 = tl.where(p1 == eos_id, eos_id, p2)
 
-            s2 = tl.load(primes_ptr + h_offs).to(tl.int64)
-            o2 = tl.load(offsets_ptr + h_offs).to(tl.int64)
-            s3 = tl.load(primes_ptr + HEADS_PER_NGRAM + h_offs).to(tl.int64)
-            o3 = tl.load(offsets_ptr + HEADS_PER_NGRAM + h_offs).to(tl.int64)
+        m0 = tl.load(mult_ptr + 0).to(tl.int64)
+        m1 = tl.load(mult_ptr + 1).to(tl.int64)
+        m2 = tl.load(mult_ptr + 2).to(tl.int64)
+        mix2 = (c0 * m0) ^ (eff_p1 * m1)
+        mix3 = mix2 ^ (eff_p2 * m2)
 
-            # Python/PyTorch positive-divisor remainder for nonnegative XOR products:
-            ids2 = (mix2 % s2) + o2
-            ids3 = (mix3 % s3) + o3
+        s2 = tl.load(primes_ptr + h_offs).to(tl.int64)
+        o2 = tl.load(offsets_ptr + h_offs).to(tl.int64)
+        s3 = tl.load(primes_ptr + HEADS_PER_NGRAM + h_offs).to(tl.int64)
+        o3 = tl.load(offsets_ptr + HEADS_PER_NGRAM + h_offs).to(tl.int64)
 
-            base = row * TOTAL_HEADS
-            tl.store(hashes_out_ptr + base + h_offs, ids2)
-            tl.store(hashes_out_ptr + base + HEADS_PER_NGRAM + h_offs, ids3)
-            tl.store(mailbox_ptr + base + h_offs, ids2)
-            tl.store(mailbox_ptr + base + HEADS_PER_NGRAM + h_offs, ids3)
-            return
+        # Match the target PLE hash for signed products, including overflow.
+        r2 = mix2 % s2
+        r3 = mix3 % s3
+        ids2 = tl.where(r2 < 0, r2 + s2, r2) + o2
+        ids3 = tl.where(r3 < 0, r3 + s3, r3) + o3
+    else:
+        ids2 = tl.full([HEADS_PER_NGRAM], -1, dtype=tl.int64)
+        ids3 = tl.full([HEADS_PER_NGRAM], -1, dtype=tl.int64)
 
-    if row * TOTAL_HEADS < clear_rows:
-        base = row * TOTAL_HEADS
-        neg = tl.full([HEADS_PER_NGRAM], -1, dtype=tl.int64)
-        tl.store(hashes_out_ptr + base + h_offs, neg)
-        tl.store(hashes_out_ptr + base + HEADS_PER_NGRAM + h_offs, neg)
-        tl.store(mailbox_ptr + base + h_offs, neg)
-        tl.store(mailbox_ptr + base + HEADS_PER_NGRAM + h_offs, neg)
+    base = row * TOTAL_HEADS
+    tl.store(hashes_out_ptr + base + h_offs, ids2)
+    tl.store(hashes_out_ptr + base + HEADS_PER_NGRAM + h_offs, ids3)
+    tl.store(mailbox_ptr + base + h_offs, ids2)
+    tl.store(mailbox_ptr + base + HEADS_PER_NGRAM + h_offs, ids3)
 
 
 @triton.jit
@@ -121,16 +123,18 @@ def _tether_ple_publish_op(
     hashes: torch.Tensor,
     mailbox: torch.Tensor,
     sequence: torch.Tensor,
-    max_batch: int,
+    graph_tokens: int,
     eos_id: int,
 ) -> None:
     b_sz = int(bonus_ids.shape[0])
-    # Export zeros the mailbox. Row zero is valid, so even the first publication
-    # after restore must mark the entire unused tail with the inactive sentinel.
-    clear_groups = (mailbox.numel() - 1) // 16
-    if b_sz > max_batch or hashes.numel() != clear_groups * 16 or max_batch > clear_groups:
+    # Helios reads graph.packed_tokens() * heads entries, including on
+    # restore. Zero is a valid ID, so write every slot in that prefix.
+    request_items = graph_tokens * 16
+    if not 0 < b_sz <= graph_tokens or hashes.numel() != b_sz * 16 or request_items >= mailbox.numel():
         raise ValueError("Tether PLE request capacity does not fit its mailbox")
-    _tether_ple_hash_publish_kernel[(clear_groups,)](
+    extra = request_items - b_sz * 16
+    tail_block = triton.next_power_of_2(triton.cdiv(extra, b_sz)) if extra else 0
+    _tether_ple_hash_publish_kernel[(b_sz,)](
         bonus_ids,
         history,
         active,
@@ -139,8 +143,9 @@ def _tether_ple_publish_op(
         offsets,
         hashes,
         mailbox,
-        clear_groups * 16,
+        request_items,
         int(eos_id),
+        TAIL_BLOCK=tail_block,
         B_SZ=b_sz,
         HEADS_PER_NGRAM=8,
         num_warps=1,
@@ -164,8 +169,11 @@ def _tether_ple_publish_op_fake(
 def _tether_ple_publish_inactive_op(
     mailbox: torch.Tensor,
     sequence: torch.Tensor,
-    clear_ints: int,
+    graph_tokens: int,
 ) -> None:
+    clear_ints = graph_tokens * 16
+    if not 0 < clear_ints < mailbox.numel():
+        raise ValueError("Tether PLE inactive graph exceeds its mailbox")
     _clear_requests[(triton.cdiv(clear_ints, 256),)](mailbox, clear_ints, num_warps=4)
     _publish_flag[(1,)](
         mailbox,
@@ -176,7 +184,7 @@ def _tether_ple_publish_inactive_op(
 
 
 @_tether_ple_publish_inactive_op.register_fake
-def _tether_ple_publish_inactive_op_fake(mailbox, sequence, clear_ints):
+def _tether_ple_publish_inactive_op_fake(mailbox, sequence, graph_tokens):
     pass
 
 
@@ -184,8 +192,8 @@ def _tether_ple_publish_inactive_op_fake(mailbox, sequence, clear_ints):
 def _tether_staged_ple_lookup_op(
     source: torch.Tensor,
     weight: torch.Tensor,
-    scales: torch.Tensor | None,
-    scale: torch.Tensor | None,
+    weight_scale: torch.Tensor,
+    weight_scale_2: torch.Tensor | None,
     ids: torch.Tensor,
     count: torch.Tensor,
     out: torch.Tensor,
@@ -201,15 +209,13 @@ def _tether_staged_ple_lookup_op(
     wait_for_readiness(source, event, timings, frame, int(interval), barrier_input, barrier_output, barrier)
     if int(plan) >= 0 and out.shape[0] > 0:
         state = require_prepared(plan_from_handle(plan), "sequence.ple_embedding", out.device)
-        lookup_weight, lookup_scale, lookup_scale_2 = _ple_lookup_planes(
-            state.query.quant_mode, weight, scales, scale
-        )
-        state.run_lookup(lookup_weight, lookup_scale, lookup_scale_2, ids, count, out, token_count=out.shape[0])
+        state.run_lookup(weight, weight_scale, weight_scale_2, ids, count, out, token_count=out.shape[0])
 
 
 @_tether_staged_ple_lookup_op.register_fake
 def _tether_staged_ple_lookup_op_fake(
-    source, weight, scales, scale, ids, count, out, timings, frame, barrier_input, barrier_output, barrier, plan, event, interval
+    source, weight, weight_scale, weight_scale_2, ids, count, out, timings, frame,
+    barrier_input, barrier_output, barrier, plan, event, interval
 ):
     pass
 
@@ -352,18 +358,13 @@ class PreparedTetherPLEInactiveHook:
         device = channel.weights.device
         barrier = readiness_barrier(device, runtime=runtime, session=session, coordinator=coordinator, name=name + ".barrier")
         self.wait = PreparedReadinessWait(channel.target_table.timings, channel.interval, barrier=barrier)
-        self.clear_ints = channel.mailbox.device_view.numel() - 1
 
     def functional(self, *, session):
         self.wait.functional(session=session)
         return self
 
-    def publish(self) -> None:
-        _tether_ple_publish_inactive_op(
-            self.mailbox,
-            self.sequence,
-            self.clear_ints,
-        )
+    def publish(self, graph_tokens: int) -> None:
+        _tether_ple_publish_inactive_op(self.mailbox, self.sequence, graph_tokens)
 
     def wait_ready(self, source: torch.Tensor) -> None:
         bi, bo = self.wait.operands(source)
@@ -379,10 +380,22 @@ class PreparedTetherPLEInactiveHook:
         )
 
 
+def _tether_lookup_planes(mode, weight, scales, scale):
+    """Bind Qwen4's byte buffers to the b12x lookup operands once during preparation."""
+    if mode == "fp8_e4m3_per_tensor" and scales is None and scale is not None:
+        return weight.view(torch.float8_e4m3fn), scale, None
+    if mode == "nvfp4_group16" and scales is not None and scale is not None:
+        return weight, scales.view(torch.float8_e4m3fn), scale
+    raise ValueError(f"Invalid Tether PLE lookup planes for {mode!r}")
+
+
 class PreparedTetherPLELookup:
     """Overlapped live 20.5B 3-gram PLE publish and dequantized lookup for PreparedTetherDraft."""
 
-    def __init__(self, channel: TetherPLEChannel, batch: int, *, session, name: str, runtime=None, coordinator=None):
+    def __init__(self, channel: TetherPLEChannel, batch: int, *, graph_tokens: int,
+                 session, name: str, runtime=None, coordinator=None):
+        if not 0 < batch <= channel.max_batch or not batch <= graph_tokens <= channel.hashes.shape[0]:
+            raise ValueError("Tether PLE batch and graph must fit the staging capacity")
         self.event = channel.ready.cuda_event
         self.mailbox = channel.mailbox.device_view
         self.sequence = channel.target_table.sequence
@@ -393,12 +406,10 @@ class PreparedTetherPLELookup:
         heads = target.layout.caps.head_count
         self.eos_id = int(target.layout.caps.eos_token_id)
         self.geometry = target.geometry
-        self.scale = target.scale
-        self.hashes = channel.hashes
-        self.request_capacity = channel.max_batch
+        self.graph_tokens = graph_tokens
         self.ids = channel.hashes[:batch]
-        self.weights = channel.weights[: batch * heads]
-        self.scales = None if channel.scales is None else channel.scales[: batch * heads]
+        weights = channel.weights[: batch * heads]
+        scales = None if channel.scales is None else channel.scales[: batch * heads]
         barrier = readiness_barrier(device, runtime=runtime, session=session, coordinator=coordinator, name=name + ".barrier")
         self.wait = PreparedReadinessWait(target.timings, channel.interval, barrier=barrier)
 
@@ -416,7 +427,8 @@ class PreparedTetherPLELookup:
         hist_ex = torch.full((batch, 2), self.eos_id, dtype=torch.int64, device=device)
         zero_cnt = torch.zeros((1,), dtype=torch.int32, device=device)
         out_ex = torch.zeros((batch, caps.embedding_dim), dtype=torch.bfloat16, device=device)
-        lw, ls, ls2 = _ple_lookup_planes(caps.quant_mode, self.weights, self.scales, target.scale)
+        lw, ls, ls2 = _tether_lookup_planes(caps.quant_mode, weights, scales, target.scale)
+        self.weight, self.weight_scale, self.weight_scale_2 = lw, ls, ls2
         self.plan = ple_embedding.plan(
             caps,
             geometry=self.geometry.geometry,
@@ -462,10 +474,10 @@ class PreparedTetherPLELookup:
             g.multipliers,
             g.prime_sizes,
             g.table_offsets,
-            self.hashes,
+            self.ids,
             self.mailbox,
             self.sequence,
-            self.request_capacity,
+            self.graph_tokens,
             self.eos_id,
         )
 
@@ -474,9 +486,9 @@ class PreparedTetherPLELookup:
         bi, bo = self.wait.operands(dep_source)
         _tether_staged_ple_lookup_op(
             dep_source,
-            self.weights,
-            self.scales,
-            self.scale,
+            self.weight,
+            self.weight_scale,
+            self.weight_scale_2,
             self.ids,
             count,
             out,
@@ -704,12 +716,13 @@ class TetherSpeculativePreparation:
             del w_facade, auxiliary, metadata, ctx_pool, session, name, workspace
             return PreparedTetherContext(pool)
 
-        def make_draft(w_facade, d_scratch, metadata, d_pool, *, logit_slice=None, **kwargs):
+        def make_draft(w_facade, d_scratch, metadata, d_pool, *, graph_tokens, logit_slice=None, **kwargs):
             b_rows = metadata.starts.numel()
             ple_lk = (
                 PreparedTetherPLELookup(
                     self.tether_ple_channel,
                     b_rows,
+                    graph_tokens=graph_tokens,
                     session=kwargs["session"],
                     name=kwargs["name"] + ".ple",
                     runtime=kwargs.get("runtime"),
@@ -776,8 +789,14 @@ class TetherSpeculativePreparation:
         return resume
 
     def round(self, batch: int, width: int, name: str, *, target_token_capacity: int | None = None):
+        tokens = batch * width if target_token_capacity is None else target_token_capacity
+        forwards = SimpleNamespace(
+            decoder=self.forwards.decoder,
+            context=self.forwards.context,
+            draft=partial(self.forwards.draft, graph_tokens=tokens),
+        )
         operation = PreparedParallelDraftRound(
-            self, batch, width, name, target_token_capacity=target_token_capacity, forwards=self.forwards
+            self, batch, width, name, target_token_capacity=tokens, forwards=forwards
         )
         operation.prepare()
         self.owners.append(operation)

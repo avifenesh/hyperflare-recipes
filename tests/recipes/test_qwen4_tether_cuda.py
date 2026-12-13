@@ -166,27 +166,37 @@ def test_tether_gdn_indexed_readout():
     torch.testing.assert_close(out, expected, rtol=.01, atol=.001)
 
 
-def test_tether_ple_history_and_inactive_rows():
+@pytest.mark.parametrize("tokens", [3, 4, 11, 24])
+@pytest.mark.parametrize("multiplier", [23703573157769, 2**62 + 1])
+def test_tether_ple_history_and_inactive_rows(tokens, multiplier):
     eos = 248044
     history = torch.tensor([[2, 3], [5, eos], [7, 9]], device="cuda")
     bonus = torch.tensor([11, 12, 13], device="cuda")
     active = torch.tensor([True, True, False], device="cuda")
-    mult = torch.tensor([23703573157769, 20109073645365, 8052911324071], device="cuda")
+    mult = torch.tensor([multiplier, 20109073645365, 8052911324071], device="cuda")
     primes = torch.arange(10007, 10039, 2, device="cuda")
     offsets = primes.cumsum(0) - primes
     hashes = torch.zeros(64, 16, dtype=torch.int64, device="cuda")
     mailbox = torch.zeros(1025, dtype=torch.int64, device="cuda")
     sequence = torch.tensor([97], device="cuda")
-    _tether_ple_publish_op(bonus, history, active, mult, primes, offsets, hashes, mailbox, sequence, 3, eos)
+    _tether_ple_publish_op(bonus, history, active, mult, primes, offsets, hashes[:3], mailbox, sequence, tokens, eos)
     p1 = history[:, 1]
     p2 = torch.where(p1 == eos, eos, history[:, 0])
     mix = (bonus * mult[0]) ^ (p1 * mult[1])
     ids = torch.stack((mix, mix ^ (p2 * mult[2])), dim=1).repeat_interleave(8, dim=1) % primes + offsets
     assert torch.equal(hashes[:2], ids[:2])
-    assert (hashes[2:] == -1).all()
-    assert torch.equal(mailbox[:-1], hashes.flatten()) and mailbox[-1] == 97
-    _tether_ple_publish_inactive_op(mailbox, sequence + 1, 1024)
-    assert (mailbox[:-1] == -1).all() and mailbox[-1] == 98
+    assert (hashes[2] == -1).all() and (hashes[3:] == 0).all()
+    assert torch.equal(mailbox[:48], hashes[:3].flatten()) and mailbox[-1] == 97
+    assert (mailbox[48:tokens * 16] == -1).all() and (mailbox[tokens * 16:-1] == 0).all()
+    _tether_ple_publish_inactive_op(mailbox, sequence + 1, 1)
+    assert (mailbox[:16] == -1).all() and mailbox[-1] == 98
+    assert torch.equal(mailbox[16:32], ids[1])
+    _tether_ple_publish_inactive_op(mailbox, sequence + 2, 64)
+    assert (mailbox[:-1] == -1).all() and mailbox[-1] == 99
+    with pytest.raises(ValueError, match="capacity"):
+        _tether_ple_publish_op(bonus, history, active, mult, primes, offsets, hashes[:3], mailbox, sequence, 65, eos)
+    with pytest.raises(ValueError, match="mailbox"):
+        _tether_ple_publish_inactive_op(mailbox, sequence, 65)
 
 
 def test_tether_native_dense_activations_with_uncalibrated_projection():
@@ -217,11 +227,39 @@ def test_tether_ple_staging_matches_loaded_target():
     if not snapshot:
         pytest.skip("set FLARE_QWEN4_SNAPSHOT to a Qwen4-35B-A3B checkpoint")
     manifest = inspect_qwen38_checkpoint(snapshot)
-    tokens = 256
+    tokens = 4096
     target_table = PLETable.load(manifest, torch.device("cuda", 0), tokens=tokens)
     try:
         channel = TetherPLEChannel.allocate(target_table, max_tokens=tokens, max_batch=2)
         try:
+            # A restore zeros all host requests. Replay the same captured
+            # graph after a larger prefill and a change of live request.
+            host = channel.mailbox.host_view
+            device = channel.mailbox.device_view
+            g = target_table.geometry
+            bonus = torch.tensor([11, 12], device="cuda")
+            history = torch.tensor([[2, 3], [5, 6]], device="cuda")
+            active = torch.tensor([True, False], device="cuda")
+            sequence = torch.tensor([97], device="cuda")
+            args = (bonus, history, active, g.multipliers, g.prime_sizes, g.table_offsets,
+                    channel.hashes[:2], device, sequence, 7, target_table.layout.caps.eos_token_id)
+            _tether_ple_publish_op(*args)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                _tether_ple_publish_op(*args)
+            torch.cuda.synchronize()
+            host.zero_()
+            graph.replay()
+            torch.cuda.synchronize()
+            assert host[-1] == 97 and (host[:16] >= 0).all()
+            assert (host[16:112] == -1).all() and (host[112:-1] == 0).all()
+            _tether_ple_publish_inactive_op(device, sequence + 1, tokens)
+            active.logical_not_()
+            sequence.add_(2)
+            graph.replay()
+            torch.cuda.synchronize()
+            assert host[-1] == 99 and (host[:16] == -1).all()
+            assert (host[16:32] >= 0).all() and (host[32:-1] == -1).all()
             assert channel.weights.shape == target_table.weights.shape
             assert channel.weights.data_ptr() != target_table.weights.data_ptr()
             assert channel.hashes.shape == target_table.hashes.shape

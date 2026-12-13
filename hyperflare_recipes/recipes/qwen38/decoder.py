@@ -619,9 +619,6 @@ class PreparedDecoder:
             and runtime.should_allreduce(scratch.hidden[:half])
         )
         self.tokens = scratch.residual.shape[0]
-        # TP1 never pipelines prefill. Wider Tether ranks would have to complete both PLE handshakes.
-        if self.pipelined_prefill and tether_ple_inactive is not None:
-            raise ValueError("Tether PLE requires non-pipelined prefill to complete the embedding handshake")
         self.half_tokens = half if self.pipelined_prefill else 0
         self._name = name
         self._runtime = runtime
@@ -2495,7 +2492,7 @@ class PreparedDecoder:
         self.ple.publish_lookahead(runtime.ple)
         self.ple.embedding_lookup.publish(runtime.ple)
         if self.tether_ple_inactive is not None:
-            self.tether_ple_inactive.publish()
+            self.tether_ple_inactive.publish(self.tokens)
         embedding = self.embedding(token_ids=runtime.ple.token_ids, num_rows=runtime.gdn.num_tokens)
         if self._tiered_moe is not None:
             self._tiered_moe.embed_prefetch(embedding, runtime.gdn.num_tokens)

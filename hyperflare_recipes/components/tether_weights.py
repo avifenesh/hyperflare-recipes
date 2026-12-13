@@ -296,6 +296,14 @@ def validate_tether_metadata(manifest, config: TetherConfig, *, load_ple: bool =
     b = config.block_size
     q_cross = config.cross_num_q_heads * config.target_head_dim
 
+    for key in manifest.tensors:
+        if not key.startswith("layers."):
+            continue
+        if not config.use_gdn_state_readout and ".gdn_attn." in key:
+            raise ValueError(f"Tether tensor {key} requires use_gdn_state_readout")
+        if not config.use_dynamic_conv and (".attention_conv." in key or ".mlp_conv." in key):
+            raise ValueError(f"Tether tensor {key} requires use_dynamic_conv")
+
     required: dict[str, tuple[int, ...]] = {
         "enorm.weight": (h,),
         "hc_norm.weight": (config.hc_count, h),

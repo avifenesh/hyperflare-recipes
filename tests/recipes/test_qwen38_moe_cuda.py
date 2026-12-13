@@ -120,7 +120,8 @@ def _assert_values(actual, expected):
 def expert_state(experts):
     state = require_prepared(experts.plan, experts.plan.contract.component_id)
     if hasattr(state, "for_tokens"):
-        state = state.for_tokens(experts.output_layout[0][0], **experts.precision)
+        rows = experts.output.shape[0] if experts.output is not None else experts.output_layout[0][0]
+        state = state.for_tokens(rows, **experts.precision)
     return state
 
 
@@ -129,7 +130,8 @@ def _quant_scale_math(experts):
     plan = state.scratch.launch_plan
     if plan.implementation == "micro":
         # NVFP4 tensor-core decode uses the same block quantizers as the dynamic path.
-        if not plan.decode_config.nvfp4_decode_tc:
+        decode = getattr(plan, "decode_config", None)
+        if not getattr(decode, "nvfp4_decode_tc", False):
             return "micro"
     else:
         assert plan.implementation == "dynamic"
@@ -582,7 +584,8 @@ def test_qwen4_nvfp4_decode_reference():
     snapshot = Path(os.environ.get("FLARE_QWEN4_SNAPSHOT", "/data/models/Qwen4-35B-A3B-NVFP4"))
     if not snapshot.is_dir():
         pytest.skip("Qwen4-35B-A3B NVFP4 snapshot unavailable")
-    assert os.environ.get("CUDA_VISIBLE_DEVICES")
+    if not os.environ.get("CUDA_VISIBLE_DEVICES"):
+        pytest.fail("assign a CUDA device with CUDA_VISIBLE_DEVICES")
     device = torch.device("cuda", 0)
     if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
         pytest.skip("requires SM120/121")
@@ -616,4 +619,5 @@ def test_qwen4_nvfp4_decode_reference():
                            for name in ("gate_proj", "up_proj", "down_proj")]
             down = nvfp4_expert_reference(values, *projections, quant_scale_math=scale_math).down
             expected += down * probability
-    _assert_values(actual, expected.bfloat16())
+    metrics = _assert_values(actual, expected.bfloat16())
+    print(json.dumps({"scale_math": scale_math, **metrics}, sort_keys=True))

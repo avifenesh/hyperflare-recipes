@@ -126,7 +126,8 @@ For the [Tether v4 checkpoint](https://huggingface.co/Avifenesh/Qwen4-35B-A3B-Te
 and a local Qwen4-35B-A3B NVFP4 target snapshot in `TARGET`, run
 
 ```bash
-hf download Avifenesh/Qwen4-35B-A3B-Tether config.json model.safetensors --local-dir ./tether
+hf download Avifenesh/Qwen4-35B-A3B-Tether config.json model.safetensors \
+  --revision c394ae253056d411d9d504c40720f21747ad2074 --local-dir ./tether
 ignition export "$TARGET" --gpus 0 --max-concurrency 1 --prefill-chunk-size 256 \
   --speculative-method tether --draft-checkpoint ./tether --mtp-draft-tokens 7 \
   --tether-ple --draft-head-quantization nvfp4 --draft-projection-quantization nvfp4 \

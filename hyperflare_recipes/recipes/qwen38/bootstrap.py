@@ -81,7 +81,7 @@ from ignition.preparation.scratch import ScratchArena
 from ignition.progress import phase
 
 from .draft_config import draft_spec
-from .recipe import QWEN4_35B_RECIPE, Qwen38Parameters, RECIPE
+from .recipe import QWEN4_35B_RECIPE, Qwen38Parameters, RECIPE, tether_nvfp4_head
 from .attention import QSAState, RotaryTables
 from .decoder import (
     _PIPELINED_PREFILL_MIN_TOKENS,
@@ -380,7 +380,16 @@ class PreparationConfig(BasePreparationConfig):
         return max((width for _, width, _ in self.speculative_round_shapes), default=1) if self.mtp else 1
 
 
-def _identity(manifest, world_size=1, *, config=None, draft_config=None, steering_sha256: str | None = None):
+def _tether_identity(config, draft_config):
+    with (config.draft_snapshot / "model.safetensors").open("rb") as source:
+        digest = hashlib.file_digest(source, "sha256").hexdigest()
+    return dict(config=draft_config.text, sha256=digest,
+                projection_quantization=config.parameters.draft_projection_quantization,
+                tether_ple=config.parameters.tether_ple, valid_vocabulary=config.geometry.valid_vocabulary)
+
+
+def _identity(manifest, world_size=1, *, config=None, draft_config=None, steering_sha256: str | None = None,
+              tether_identity=None):
     sources = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
                for path in sorted(Path(__file__).parent.glob("*.py"))}
     components = Path(__file__).parents[2] / "components"
@@ -411,11 +420,7 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None, steerin
             if config.online_mxfp8_scope != "all":
                 value["draft"]["online_mxfp8_scope"] = config.online_mxfp8_scope
             if config.speculative_method == "tether":
-                with (config.draft_snapshot / "model.safetensors").open("rb") as source:
-                    digest = hashlib.file_digest(source, "sha256").hexdigest()
-                value["draft"].update(config=draft_config.text, sha256=digest,
-                    projection_quantization=config.parameters.draft_projection_quantization,
-                    tether_ple=config.parameters.tether_ple)
+                value["draft"].update(tether_identity or _tether_identity(config, draft_config))
             elif draft_config is not None:
                 spec = draft_spec(geometry)
                 value["draft"].update(repository=spec.repository, revision=spec.revision, config=draft_config.text)
@@ -747,7 +752,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
     torch.cuda.set_device(device)
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_qwen38_checkpoint(snapshot)
-    tether_nvfp4 = config.speculative_method == "tether" and config.draft_head_quantization == "nvfp4"
+    tether_nvfp4 = tether_nvfp4_head(config.speculative_method, config.draft_head_quantization)
     if config.draft_head_quantization is not None and not tether_nvfp4 and "lm_head" in (manifest.quantized_layers or ()):
         raise ValueError("draft head conversion requires BF16 checkpoint vocabulary weights")
     if config.target_head_quantization is not None and "lm_head" in (manifest.quantized_layers or ()):
@@ -946,6 +951,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
         dflash_vocabulary_top_k=dflash_vocabulary_top_k,
     )
     collectives = dict(runtime=collective, vocabulary_runtime=vocabulary_collective, coordinator=coordinator)
+    # Both tuning and compiled forwards depend on the projection layout and checkpoint.
+    tether_identity = _tether_identity(config, draft_config) if has_tether else None
     session = preparation_session(
         compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
         native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
@@ -954,6 +961,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                    "shard_hyperconnections": config.shard_hyperconnections,
                    "force_moe_decode_a16": config.force_moe_decode_a16,
                    "speculative_method": config.speculative_method,
+                   **({"tether": tether_identity} if has_tether else {}),
                    "online_mxfp8": config.online_mxfp8, "draft_head_quantization": config.draft_head_quantization,
                    **({"online_mxfp8_scope": config.online_mxfp8_scope}
                       if config.online_mxfp8_scope != "all" else {}),
@@ -1052,7 +1060,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                                          target_topk_runtime=target_topk_gather_collective,
                                          logprob_runtime=logprob_gather_collective)
                     if has_tether:
-                        draft_options.update(tether_ple_channel=tether_channel, valid_vocabulary=248_077)
+                        draft_options.update(tether_ple_channel=tether_channel, valid_vocabulary=g.valid_vocabulary)
                 else:
                     from .speculative_model import SpeculativePreparation
                     draft_options = dict(mtp_weights=mtp_weights, result_runtime=result_collective,
@@ -1190,8 +1198,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                             if not config.packed_verification or width == 1
                             else f"speculative{batch}x{width}p{packed}")
                     operation = speculation.round(batch, width, name, target_token_capacity=packed)
-                    operation.prepare()
                     if not has_parallel_draft:
+                        operation.prepare()
                         operation.functional(session=session)
                     add(name, operation, "speculative", batch, width, fields, enabled=True,
                         packed_token_capacity=packed)
@@ -1328,6 +1336,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
         free, total = device_memory_info(device)
         memory = {"weights_bytes": weights.allocated_bytes, "ngram_request_bytes": table.mailbox.host_view.nbytes
                   + (tether_channel.mailbox.host_view.nbytes if tether_channel else 0),
+            "tether_ple_staging_bytes": tether_channel.staging_bytes if tether_channel else 0,
             "hybrid_state_bytes": state.backing.nbytes, "state_rows": state_rows,
             "preparation_state_bytes": state.backed_slots * layout.row_bytes,
             "preparation_state_rows": state.backed_slots,
@@ -1365,7 +1374,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
         buffers["request_pending_token"] = requests.pending_token
         image_spec = QWEN38_IMAGE_SPEC if g is QWEN38_GEOMETRY else QWEN4_IMAGE_SPEC
         server_config = {"model_id": MODEL_ID if g is QWEN38_GEOMETRY else active_recipe.served_model_name,
-            "identity": _identity(manifest, shard.world_size, config=config, draft_config=draft_config, steering_sha256=steering_hex),
+            "identity": _identity(manifest, shard.world_size, config=config, draft_config=draft_config, steering_sha256=steering_hex,
+                                  tether_identity=tether_identity),
             "max_sequence_tokens": config.context, "prefill_chunk_size": config.prefill_chunk_size,
             "pages": page_capacity, "state_rows": state_rows, "snapshots": snapshots, "page_tokens": 64,
             "frontend": prepare_frontend(manifest.snapshot, eos_token_ids=[248046, 248044], image_spec=image_spec),

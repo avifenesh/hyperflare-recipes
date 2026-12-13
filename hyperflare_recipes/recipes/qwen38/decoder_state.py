@@ -331,8 +331,8 @@ class PreparedDecoderState:
             raise ValueError("single-row residual checkpoint requires a single-row prefill state")
         if self.pool.layout.speculative_tokens and self.maintain_draft_state:
             residual_width = self.pool.layout.geometry.residual_width
-            saved = self.pool.region("target_residual")
-            rope = self.pool.region("target_residual_position")
+            saved = self.pool.reserved_region("target_residual")
+            rope = self.pool.reserved_region("target_residual_position")
             self._residual = compile_kernel(_residual_checkpoint,
                 (residual, saved, self.qsa.rope_positions, rope, self.inputs.row_slot_ids, self.token_state.active,
                  self.gdn.query_start_loc, self.inputs.request_state_rows, saved.stride(0), rope.stride(0), 1024,

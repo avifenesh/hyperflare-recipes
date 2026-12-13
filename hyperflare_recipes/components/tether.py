@@ -701,8 +701,10 @@ class TetherScratch:
 class PreparedTetherContext:
     """Save the accepted bonus-producing 4-stream target Hyper-Connection residual in O(1) (0 B draft KV)."""
 
-    def __init__(self, target_residual: torch.Tensor):
-        self.target_residual = target_residual
+    def __init__(self, pool):
+        # A restored request can occupy a row backed after capture.
+        self.target_residual = pool.reserved_region("target_residual")
+        self.target_position = pool.reserved_region("target_residual_position")
 
     def functional(self):
         return self
@@ -711,7 +713,14 @@ class PreparedTetherContext:
         idx = (metadata.query_start_loc[:-1].long() + (counts.long() - 1).clamp_min(0)).clamp(
             0, residual.shape[0] - 1
         )
-        save_hidden(residual[idx], self.target_residual, metadata.state_rows, counts > 0)
+        active = counts > 0
+        save_hidden(residual[idx], self.target_residual, metadata.state_rows, active)
+        # Text positions use one rotary coordinate on all three axes.
+        positions = metadata.rotary_positions
+        if positions is None:
+            positions = metadata.positions[:, None]
+        accepted = positions[idx].expand(-1, 3).contiguous()
+        save_hidden(accepted, self.target_position, metadata.state_rows, active)
 
 
 def _tether_kv_splits(batch: int, window: int, k_blk: int, capability: tuple[int, int]) -> int:
@@ -1014,7 +1023,7 @@ class PreparedTetherDraft:
         self.config = cfg
         self.tw = tw
         self.pool = pool
-        self.target_residual = pool.region("target_residual")
+        self.target_residual = pool.reserved_region("target_residual")
         self.ple_history = request_history
         self.row_slots = row_slots
         self.ple_lookup = ple_lookup
@@ -1131,7 +1140,7 @@ class PreparedTetherDraft:
                 gdn_lid = cfg.target_gdn_layer_ids[idx]
                 gdn = PreparedTetherGdnReadout(
                     lw,
-                    pool.gdn[gdn_lid].recurrent,
+                    pool.reserved_region(f"gdn.{gdn_lid}.recurrent"),
                     cfg,
                     batch=batch,
                     k_blk=k_blk,

@@ -125,7 +125,11 @@ def _tether_ple_publish_op(
     eos_id: int,
 ) -> None:
     b_sz = int(bonus_ids.shape[0])
-    clear_groups = max(b_sz, int(max_batch))
+    # Export zeros the mailbox. Row zero is valid, so even the first publication
+    # after restore must mark the entire unused tail with the inactive sentinel.
+    clear_groups = (mailbox.numel() - 1) // 16
+    if b_sz > max_batch or hashes.numel() != clear_groups * 16 or max_batch > clear_groups:
+        raise ValueError("Tether PLE request capacity does not fit its mailbox")
     _tether_ple_hash_publish_kernel[(clear_groups,)](
         bonus_ids,
         history,
@@ -273,6 +277,10 @@ class TetherPLEChannel:
             mailbox.close()
             raise
 
+    @property
+    def staging_bytes(self) -> int:
+        return self.weights.nbytes + self.hashes.nbytes + (0 if self.scales is None else self.scales.nbytes)
+
     def buffers(self) -> dict[str, torch.Tensor]:
         out = {
             "tether_ple_weights": self.weights,
@@ -381,7 +389,7 @@ class PreparedTetherPLELookup:
         self.geometry = target.geometry
         self.scale = target.scale
         self.hashes = channel.hashes
-        self.request_capacity = min(channel.max_batch * 8, channel.hashes.shape[0])
+        self.request_capacity = channel.max_batch
         self.ids = channel.hashes[:batch]
         self.weights = channel.weights[: batch * heads]
         self.scales = None if channel.scales is None else channel.scales[: batch * heads]
@@ -679,7 +687,6 @@ class TetherSpeculativePreparation:
             draft_config, weights.shard, requests.capacity * self.block_size, device, block_size=self.block_size
         )
 
-        target_residual = pool.region("target_residual")
         eff_head = weights.target_lm_head if draft_head is None else draft_head
         head_act = "a16" if draft_head is not None else "auto"
 
@@ -689,7 +696,7 @@ class TetherSpeculativePreparation:
 
         def make_context(w_facade, auxiliary, metadata, ctx_pool, *, session, name, workspace):
             del w_facade, auxiliary, metadata, ctx_pool, session, name, workspace
-            return PreparedTetherContext(target_residual)
+            return PreparedTetherContext(pool)
 
         def make_draft(w_facade, d_scratch, metadata, d_pool, *, logit_slice=None, **kwargs):
             b_rows = metadata.starts.numel()

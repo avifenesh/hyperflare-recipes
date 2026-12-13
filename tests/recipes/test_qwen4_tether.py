@@ -35,6 +35,7 @@ def test_tether_layout():
     assert layout.row_bytes == RECIPE.speculative_methods["tether"].ranks[1].state_row_bytes
     assert layout.region("target_residual").nbytes == 16384
     assert layout.region("target_residual_position").nbytes == 24
+    assert G.valid_vocabulary == 248077 < G.vocab_size
     assert layout.draft_ring_capacity == 0
     assert not any(r.name.startswith("draft") for r in layout.regions)
 
@@ -93,7 +94,7 @@ def test_tether_identity_tracks_checkpoint_bytes_and_ple(tmp_path):
     import torch
     from safetensors.torch import save_file
 
-    from hyperflare_recipes.recipes.qwen38.bootstrap import PreparationConfig, _identity
+    from hyperflare_recipes.recipes.qwen38.bootstrap import PreparationConfig, _identity, _tether_identity
 
     manifest = SimpleNamespace(geometry=G, headers_sha256="target", metadata_sha256={"config.json": "config"})
     draft = config()
@@ -105,9 +106,16 @@ def test_tether_identity_tracks_checkpoint_bytes_and_ple(tmp_path):
     before = _identity(manifest, config=cfg, draft_config=draft)
     assert before == _identity(manifest, config=cfg, draft_config=draft)
     with_ple = replace(cfg, parameters=replace(params, tether_ple=True))
-    assert before != _identity(manifest, config=with_ple, draft_config=draft)
+    projection = replace(cfg, parameters=replace(params, draft_projection_quantization="nvfp4"))
+    namespace = _tether_identity(cfg, draft)
+    assert namespace == _tether_identity(cfg, draft)
+    for variant in (with_ple, projection):
+        assert before != _identity(manifest, config=variant, draft_config=draft)
+        assert namespace != _tether_identity(variant, draft)
+    assert namespace != _tether_identity(cfg, config(use_ple_ngram=False))
     save_file({"enorm.weight": torch.ones(2048, dtype=torch.bfloat16)}, weights)
     assert before != _identity(manifest, config=cfg, draft_config=draft)
+    assert namespace != _tether_identity(cfg, draft)
 
 
 def test_tether_native_head_accounting_and_incomplete_snapshot(tmp_path):
@@ -128,3 +136,22 @@ def test_tether_native_head_accounting_and_incomplete_snapshot(tmp_path):
     with pytest.raises(UsageError, match="choose one Tether projection"):
         replace(separate, draft_projection_quantization="nvfp4",
                 online_mxfp8=replace(separate.online_mxfp8, enabled=True)).validate(ctx)
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+def test_tether_ple_staging_cost(fp8):
+    import torch
+    from hyperflare_recipes.recipes.qwen38.recipe import Qwen38Checkpoint
+    from hyperflare_recipes.recipes.qwen38.tether import TetherPLEChannel
+
+    checkpoint = Qwen38Checkpoint(**vars(RECIPE.checkpoints[0]), fp8_ple=fp8)
+    base = RECIPE.parameters
+    off = replace(base, speculation=replace(base.speculation, method="tether"))
+    on = replace(off, tether_ple=True)
+    tokens = on.prefill_chunk
+    width = G.ple_embedding_width if fp8 else G.ple_packed_width
+    channel = TetherPLEChannel(target_table=None, mailbox=None, ready=None, max_batch=on.max_concurrency,
+        weights=torch.empty(tokens * 16, width, dtype=torch.uint8, device="meta"),
+        scales=None if fp8 else torch.empty(tokens * 16, G.ple_scale_width, dtype=torch.uint8, device="meta"),
+        hashes=torch.empty(tokens, 16, dtype=torch.int64, device="meta"))
+    assert RECIPE.weights_bytes(checkpoint, 1, on) - RECIPE.weights_bytes(checkpoint, 1, off) == channel.staging_bytes

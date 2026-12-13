@@ -3,11 +3,15 @@
 """Exercise Tether reads and accepted-prefix writes against explicit tensor references."""
 
 import os
+from dataclasses import replace
 
 import pytest
 import torch
 
+from ignition.components.state import gather_rows
 from hyperflare_recipes.components.paged_batch import Metadata
+from hyperflare_recipes.recipes.qwen38.geometry import QWEN4_35B_GEOMETRY
+from hyperflare_recipes.recipes.qwen38.state import HybridStatePool
 from hyperflare_recipes.components.tether import (
     PreparedTetherContext,
     _tether_indexed_gdn_readout_kernel,
@@ -25,9 +29,23 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def _grown_pool():
+    # Retain only two preparation rows while backing six rows for replay.
+    from .test_qwen4_tether import config
+
+    pool = HybridStatePool.allocate(6, "cuda", speculative_tokens=7, geometry=QWEN4_35B_GEOMETRY,
+                                    draft_config=config())
+    gdn = {i: replace(state, convolution=state.convolution[:2], recurrent=state.recurrent[:2])
+           for i, state in pool.gdn.items()}
+    return replace(pool, backing=pool.backing[:2], gdn=gdn, backed_slots=2, reserved_backing=pool.backing)
+
+
 def test_tether_acceptance_and_width_one():
-    dest = torch.full((6, 16384), -7, device="cuda", dtype=torch.bfloat16)[:, :8192]
-    save = PreparedTetherContext(dest)
+    pool = _grown_pool()
+    dest = pool.reserved_region("target_residual").fill_(-7)
+    positions = pool.reserved_region("target_residual_position").fill_(-1)
+    save = PreparedTetherContext(pool)
+    graphs = []
     for width in (8, 1, 4):
         length = torch.tensor([width, 0, 1], dtype=torch.int32, device="cuda")
         rows = torch.tensor([4, 2, 1], device="cuda")
@@ -43,8 +61,38 @@ def test_tether_acceptance_and_width_one():
         expected = dest.clone()
         expected[4] = residual[max(0, width - 3)]
         expected[1] = residual[width]
+        rotary = meta.positions[:, None] + torch.arange(3, device="cuda")
+        if width == 1:
+            rotary = meta.positions[:, None].expand(-1, 3)
+            meta = replace(meta, rotary_positions=None)
+        else:
+            meta = replace(meta, rotary_positions=rotary)
+        expected_positions = positions.clone()
+        expected_positions[4] = rotary[max(0, width - 3)]
+        expected_positions[1] = rotary[width]
         save(residual, count, meta)
+        torch.testing.assert_close(positions, expected_positions, rtol=0, atol=0)
+        gathered = torch.empty((3, 8192), device="cuda", dtype=torch.bfloat16)
+        gather_rows(save.target_residual, rows, gathered)
+        torch.testing.assert_close(gathered, expected[rows], rtol=0, atol=0)
         torch.testing.assert_close(dest, expected, rtol=0, atol=0)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            save(residual, count, meta)
+            gather_rows(save.target_residual, rows, gathered)
+        graphs.append((graph, residual, count, meta, rows, gathered, expected, expected_positions))
+
+    for graph, residual, count, meta, rows, gathered, expected, expected_positions in graphs * 2:
+        dest.fill_(-7)
+        positions.fill_(-1)
+        gathered.fill_(float("nan"))
+        allocated = torch.cuda.memory_allocated()
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.cuda.memory_allocated() == allocated
+        torch.testing.assert_close(gathered, expected[rows], rtol=0, atol=0)
+        torch.testing.assert_close(dest, expected, rtol=0, atol=0)
+        torch.testing.assert_close(positions, expected_positions, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("splits", [1, 4, 8, 16])
@@ -87,13 +135,16 @@ def test_tether_fp8_paged_attention(splits):
 
 def test_tether_gdn_indexed_readout():
     torch.manual_seed(1234)
-    recurrent = torch.randn(5, 33, 128, 128, device="cuda")[:, :32]
+    pool = _grown_pool()
+    recurrent = pool.reserved_region("gdn.10.recurrent")
+    recurrent.normal_()
+    assert recurrent.shape[0] > pool.gdn[10].recurrent.shape[0]
     rows = torch.tensor([3, 1, 0, 4], device="cuda")
     active = torch.tensor([True, True, True, False], device="cuda")
     q = torch.randn(4, 7, 16, 128, device="cuda", dtype=torch.bfloat16)
     out = torch.empty(4, 7, 32, 128, device="cuda", dtype=torch.bfloat16)
     _tether_indexed_gdn_readout_kernel[(4, 32, 4)](
-        q, recurrent, rows, active, out, *recurrent.stride()[:3], 5,
+        q, recurrent, rows, active, out, *recurrent.stride()[:3], recurrent.shape[0],
         128 ** -0.5, 7, 16, 32, 128, 128, 32, num_warps=4,
     )
     normed = q.float() * torch.rsqrt(q.float().square().sum(-1, keepdim=True) + 1e-6) * 128 ** -0.5
@@ -114,7 +165,7 @@ def test_tether_ple_history_and_inactive_rows():
     hashes = torch.zeros(64, 16, dtype=torch.int64, device="cuda")
     mailbox = torch.zeros(1025, dtype=torch.int64, device="cuda")
     sequence = torch.tensor([97], device="cuda")
-    _tether_ple_publish_op(bonus, history, active, mult, primes, offsets, hashes, mailbox, sequence, 64, eos)
+    _tether_ple_publish_op(bonus, history, active, mult, primes, offsets, hashes, mailbox, sequence, 3, eos)
     p1 = history[:, 1]
     p2 = torch.where(p1 == eos, eos, history[:, 0])
     mix = (bonus * mult[0]) ^ (p1 * mult[1])

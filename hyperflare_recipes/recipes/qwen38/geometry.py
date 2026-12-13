@@ -45,6 +45,7 @@ class QwenGeometry:
     norm_weight_dtypes: tuple[str, ...] = ("F32",)
     strict_frontend_hashes: bool = True
     dflash_capture_mixed_input: bool = False
+    valid_vocabulary: int | None = None
 
     @property
     def residual_width(self) -> int:
@@ -223,6 +224,7 @@ QWEN38_GEOMETRY = QwenGeometry(
 )
 
 QWEN4_35B_GEOMETRY = QwenGeometry(
+    valid_vocabulary=248_077,  # The mask token begins the padded tail.
     name="qwen4_35b",
     architecture="Qwen4MoeForConditionalGeneration",
     model_type="qwen4_moe",

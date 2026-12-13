@@ -616,6 +616,8 @@ class PreparedDecoder:
             and runtime.should_allreduce(scratch.hidden[:half])
         )
         self.tokens = scratch.residual.shape[0]
+        if self.pipelined_prefill and tether_ple_inactive is not None:
+            raise ValueError("Tether PLE requires non-pipelined prefill to complete the embedding handshake")
         self.half_tokens = half if self.pipelined_prefill else 0
         self._name = name
         self._runtime = runtime

@@ -67,6 +67,10 @@ def _costs(state_row_bytes, page_layer_bytes, graph_bytes, *, speculating, targe
     return RankCosts(state_row_bytes, layers * page_layer_bytes, graph_bytes)
 
 
+def tether_nvfp4_head(method, quantization):
+    return method == "tether" and quantization == "nvfp4"
+
+
 def _geometry_for_context(context: ParameterContext):
     if ((context.checkpoint is not None and context.checkpoint.architecture == QWEN4_35B_GEOMETRY.architecture)
             or (context.recipe is not None and context.recipe.name == QWEN4_35B_GEOMETRY.name)):
@@ -86,6 +90,7 @@ class Qwen38Checkpoint(Checkpoint):
     rope_parameters: Mapping[str, object] | None = None
     bf16_mtp_experts: bool = False
     mxfp8_lm_head: bool = False
+    fp8_ple: bool = False
 
 
 @dataclass(frozen=True)
@@ -244,7 +249,7 @@ class Qwen38Parameters(RecipeParameters):
             raise UsageError("Flash Next online MXFP8 and draft head conversion require --speculative-method dflash2 or tether")
         if (
             self.draft_quantization.draft_head_quantization is not None
-            and not (self.speculation.method == "tether" and self.draft_quantization.draft_head_quantization == "nvfp4")
+            and not tether_nvfp4_head(self.speculation.method, self.draft_quantization.draft_head_quantization)
             and isinstance(context.checkpoint, Qwen38Checkpoint)
             and context.checkpoint.mxfp8_lm_head
         ):
@@ -465,6 +470,7 @@ def inspect_replacement(metadata, replacement):
         rope_parameters=MappingProxyType(dict(text["rope_parameters"])),
         bf16_mtp_experts=bf16_mtp_experts,
         mxfp8_lm_head=mxfp8_lm_head,
+        fp8_ple=ple_fp8,
     )
 
 
@@ -549,7 +555,7 @@ class Qwen4Parameters(Qwen38Parameters):
     draft_checkpoint: str | None = param(
         None, flag="--draft-checkpoint", metavar="PATH", value_type=str,
         group="advanced options", scope=ParameterScope.DRAFT_WEIGHT,
-        requires_speculation=True, help="local directory containing the Qwen4 Tether checkpoint",
+        requires_speculation=True, help="local Qwen4 Tether checkpoint directory (set proposal count with --mtp-draft-tokens)",
     )
     draft_projection_quantization: str | None = param(
         None, flag="--draft-projection-quantization", choices=("nvfp4",),
@@ -566,6 +572,12 @@ class Qwen4Parameters(Qwen38Parameters):
         if self.speculation is None or self.speculation.method != "tether":
             return size
         g = QWEN4_35B_GEOMETRY
+        if self.tether_ple:
+            # The second channel shares the table but needs its own rows, scales and INT64 hashes.
+            rows = max(self.prefill_chunk, self.speculation.effective_token_capacity(self.max_concurrency))
+            fp8 = isinstance(context.checkpoint, Qwen38Checkpoint) and context.checkpoint.fp8_ple
+            columns = g.ple_embedding_width if fp8 else g.ple_packed_width + g.ple_scale_width
+            size += rows * 16 * (columns + 8)
         if self.draft_quantization.draft_head_quantization == "nvfp4":
             # TP1 has 128-aligned vocabulary rows, one scale per 16 values and one FP32 gain.
             size += g.vocab_size * (g.hidden_size // 2 + g.hidden_size // 16) + 4

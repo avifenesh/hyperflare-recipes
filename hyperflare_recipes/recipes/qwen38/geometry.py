@@ -45,7 +45,7 @@ class QwenGeometry:
     norm_weight_dtypes: tuple[str, ...] = ("F32",)
     strict_frontend_hashes: bool = True
     dflash_capture_mixed_input: bool = False
-    valid_vocabulary: int | None = None
+    valid_vocab_size: int = 248077
 
     @property
     def residual_width(self) -> int:
@@ -110,6 +110,11 @@ class QwenGeometry:
     @property
     def ple_row_bytes(self) -> int:
         return self.ple_packed_width + self.ple_scale_width
+
+    def ple_staging_bytes(self, tokens: int, *, fp8: bool) -> int:
+        """Rows for 16 n-gram heads, their optional scale bytes and one INT64 hash per head."""
+        row_bytes = self.ple_embedding_width if fp8 else self.ple_row_bytes
+        return tokens * 16 * (row_bytes + 8)
 
     @property
     def ple_fp8_bytes(self) -> int:
@@ -224,7 +229,6 @@ QWEN38_GEOMETRY = QwenGeometry(
 )
 
 QWEN4_35B_GEOMETRY = QwenGeometry(
-    valid_vocabulary=248_077,  # The mask token begins the padded tail.
     name="qwen4_35b",
     architecture="Qwen4MoeForConditionalGeneration",
     model_type="qwen4_moe",

@@ -34,17 +34,26 @@ def test_tether_layout():
     layout = HybridStateLayout.build(speculative_tokens=7, world_size=1, draft_config=config(), geometry=G)
     assert layout.row_bytes == RECIPE.speculative_methods["tether"].ranks[1].state_row_bytes
     assert layout.region("target_residual").nbytes == 16384
-    assert layout.region("target_residual_position").nbytes == 24
-    assert G.valid_vocabulary == 248077 < G.vocab_size
+    assert all(r.name != "target_residual_position" for r in layout.regions)
+    assert layout.rotary_region == "rope_delta"
+    assert G.valid_vocab_size == 248077 < G.vocab_size
     assert layout.draft_ring_capacity == 0
     assert not any(r.name.startswith("draft") for r in layout.regions)
+
+
+@pytest.mark.parametrize("world_size", [1, 2, 4])
+def test_tether_vision_costs_match_target(world_size):
+    tether = RECIPE.speculative_methods["tether"].ranks[world_size]
+    target = RECIPE.plain_ranks[world_size]
+    assert tether.vision_bytes == target.vision_bytes
+    assert tether.vision_slot_bytes == target.vision_slot_bytes
 
 
 @pytest.mark.parametrize("bad", [
     dict(hc_count=1), dict(vocab_size=248077), dict(target_kv_layer_ids=[10, 19, 27, 35, 39]),
     dict(target_gdn_layer_ids=[11, 18, 26, 34, 38]), dict(conv_kernel_size=3),
     dict(target_gdn_num_v_heads=16), dict(target_num_kv_heads=1), dict(kv_sink_tokens=1024),
-    dict(use_trilinear_selector=False), dict(rotary_dim=63),
+    dict(use_trilinear_selector=False), dict(rotary_dim=63), dict(use_anchor_residual=True),
 ])
 def test_tether_incompatible_checkpoint(bad):
     with pytest.raises(ValueError):
@@ -60,11 +69,13 @@ def test_tether_cli(tmp_path):
     model = ResolvedModel(RECIPE, RECIPE.checkpoints[0], None)
     args = parse_args(["export", "qwen4-35b-a3b", "--speculative-method", "tether",
                        "--draft-checkpoint", str(tmp_path), "--tether-ple", "--draft-projection-quantization",
-                       "nvfp4", "--draft-head-quantization", "nvfp4", "--prompt-logprobs"],
+                       "nvfp4", "--draft-head-quantization", "nvfp4", "--native-dense-activations",
+                       "--prompt-logprobs"],
                       recipes=recipes())
     params = preparation.resolve_parameters(model, args)
     ctx = ParameterContext(recipe=RECIPE, checkpoint=model.checkpoint, root=params, defaults=RECIPE.parameters)
     assert params.filter_world_sizes((1, 2, 4), ctx) == (1,)
+    assert params.native_dense_activations.enabled
     assert params.tether_ple and params.draft_projection_quantization == "nvfp4"
     assert params.speculation.method == "tether"
     assert "--tether-ple" in params.reproduction_args(ctx)
@@ -138,20 +149,58 @@ def test_tether_native_head_accounting_and_incomplete_snapshot(tmp_path):
                 online_mxfp8=replace(separate.online_mxfp8, enabled=True)).validate(ctx)
 
 
-@pytest.mark.parametrize("fp8", [False, True])
-def test_tether_ple_staging_cost(fp8):
-    import torch
+@pytest.mark.parametrize("fp8, bytes_per_token", [(False, 1280), (True, 2176)])
+def test_tether_ple_staging_cost(fp8, bytes_per_token):
     from hyperflare_recipes.recipes.qwen38.recipe import Qwen38Checkpoint
-    from hyperflare_recipes.recipes.qwen38.tether import TetherPLEChannel
 
     checkpoint = Qwen38Checkpoint(**vars(RECIPE.checkpoints[0]), fp8_ple=fp8)
     base = RECIPE.parameters
     off = replace(base, speculation=replace(base.speculation, method="tether"))
     on = replace(off, tether_ple=True)
-    tokens = on.prefill_chunk
-    width = G.ple_embedding_width if fp8 else G.ple_packed_width
-    channel = TetherPLEChannel(target_table=None, mailbox=None, ready=None, max_batch=on.max_concurrency,
-        weights=torch.empty(tokens * 16, width, dtype=torch.uint8, device="meta"),
-        scales=None if fp8 else torch.empty(tokens * 16, G.ple_scale_width, dtype=torch.uint8, device="meta"),
-        hashes=torch.empty(tokens, 16, dtype=torch.int64, device="meta"))
-    assert RECIPE.weights_bytes(checkpoint, 1, on) - RECIPE.weights_bytes(checkpoint, 1, off) == channel.staging_bytes
+    expected = on.prefill_chunk * bytes_per_token
+    assert RECIPE.weights_bytes(checkpoint, 1, on) - RECIPE.weights_bytes(checkpoint, 1, off) == expected
+
+
+def test_tether_projection_precision():
+    import torch
+    from b12x.gemm.blockscaled import NVFP4LinearWeight
+    from hyperflare_recipes.components.tether import _tether_activation_mode
+
+    weight = NVFP4LinearWeight(torch.zeros((128, 128), dtype=torch.uint8),
+        torch.zeros(2048, dtype=torch.float8_e4m3fn), torch.ones(1), "multiplier", 256, 128)
+    calibrated = replace(weight, activation_global_scale=torch.ones(1))
+    assert _tether_activation_mode(weight) == "a16"
+    assert _tether_activation_mode(calibrated, weight) == "a16"
+    assert _tether_activation_mode(weight, calibrated) == "a16"
+    assert _tether_activation_mode(calibrated) == "auto"
+    assert _tether_activation_mode(torch.empty((128, 256), dtype=torch.bfloat16)) == "auto"
+
+
+def test_qwen4_dflash2_preparation(tmp_path):
+    from hyperflare_recipes.components.dflash2_geometry import DFlash2Config
+    from hyperflare_recipes.recipes.qwen38.bootstrap import PreparationConfig
+    from hyperflare_recipes.recipes.qwen38.draft_config import QWEN4_35B_EXPECTED
+    from hyperflare_recipes.recipes.qwen38.recipe import Qwen38Checkpoint
+
+    raw = dict(model_type="qwen3", architectures=["DFlash2DraftModel"], hidden_act="silu",
+               dtype="bfloat16", attention_bias=False, attention_dropout=0., tie_word_embeddings=False,
+               use_sliding_window=True, layer_types=["sliding_attention"] * 5) | QWEN4_35B_EXPECTED
+    dflash = DFlash2Config.from_dict(raw, target_hidden=G.hidden_size, target_vocabulary=G.vocab_size,
+                                    target_layers=G.num_hidden_layers, expected=QWEN4_35B_EXPECTED)
+    layout = HybridStateLayout.build(speculative_tokens=7, world_size=1, draft_config=dflash, geometry=G)
+    assert layout.row_bytes == RECIPE.speculative_methods["dflash2"].ranks[1].state_row_bytes == 74_087_168
+    assert all(r.name != "target_residual" for r in layout.regions)
+    base = RECIPE.parameters
+    params = replace(base, speculation=replace(base.speculation, method="dflash2"))
+    config = PreparationConfig(parameters=params, geometry=G, draft_snapshot=tmp_path,
+                               snapshot_budget_bytes=layout.row_bytes)
+    assert config.speculative_method == "dflash2"
+    with pytest.raises(ValueError, match="at least one state row"):
+        replace(config, snapshot_budget_bytes=layout.row_bytes - 1)
+
+    native = Qwen38Checkpoint(**vars(RECIPE.checkpoints[0]), mxfp8_lm_head=True)
+    ctx = ParameterContext(recipe=RECIPE, checkpoint=native, root=params, defaults=base, gpus=(), world_size=1)
+    params.validate(ctx)
+    separate = replace(params, draft_quantization=replace(params.draft_quantization, draft_head_quantization="nvfp4"))
+    with pytest.raises(UsageError, match="already MXFP8"):
+        separate.validate(replace(ctx, root=separate))

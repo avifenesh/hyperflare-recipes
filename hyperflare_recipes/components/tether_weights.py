@@ -109,7 +109,7 @@ class TetherWeights:
     slot_ple_gate: torch.Tensor | None
     final_norm: torch.Tensor
     out_proj: Weight | torch.Tensor
-    pre_head_norm: torch.Tensor | None
+    pre_head_norm: torch.Tensor
     layers: tuple[TetherLayerWeights, ...]
     selector: dict
 
@@ -130,7 +130,7 @@ class TetherWeights:
             raise ValueError(
                 f"unsupported Tether draft_projection_quantization: {draft_projection_quantization!r}"
             )
-        config.validate_shard(shard)
+        config.validate_world_size(shard.world_size)
         manifest = inspect_indexed_checkpoint(snapshot)
         load_ple = bool(config.use_ple_ngram and enable_ple_ngram)
         validate_tether_metadata(manifest, config, load_ple=load_ple)
@@ -173,7 +173,7 @@ class TetherWeights:
                 ple_in_norm = ple_in_proj = slot_ple_gate = None
 
             out_proj = linear("out_proj")
-            pre_head_norm = None if config.use_anchor_residual else tensor("pre_head_norm.weight")
+            pre_head_norm = tensor("pre_head_norm.weight")
 
             for i in range(config.layers):
                 p = f"layers.{i}"
@@ -316,8 +316,7 @@ def validate_tether_metadata(manifest, config: TetherConfig, *, load_ple: bool =
             "ple_in_proj.weight": (d, config.ple_embed_dim),
             "slot_ple_gate": (b, d),
         })
-    if not config.use_anchor_residual:
-        required["pre_head_norm.weight"] = (h,)
+    required["pre_head_norm.weight"] = (h,)
     for prefix in ("predecessor_codebook", "successor_codebook"):
         w_key = f"candidate_selector.{prefix}.weight"
         raw_key = f"candidate_selector.{prefix}"

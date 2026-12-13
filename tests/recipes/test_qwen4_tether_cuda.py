@@ -15,6 +15,7 @@ from hyperflare_recipes.recipes.qwen38.state import HybridStatePool
 from hyperflare_recipes.components.tether import (
     PreparedTetherContext,
     _tether_indexed_gdn_readout_kernel,
+    _tether_q_norm_partial_rope_kernel,
     _tether_paged_kv_cross_attn_split_kernel,
     _tether_paged_kv_merge_kernel,
 )
@@ -43,7 +44,6 @@ def _grown_pool():
 def test_tether_acceptance_and_width_one():
     pool = _grown_pool()
     dest = pool.reserved_region("target_residual").fill_(-7)
-    positions = pool.reserved_region("target_residual_position").fill_(-1)
     save = PreparedTetherContext(pool)
     graphs = []
     for width in (8, 1, 4):
@@ -61,17 +61,7 @@ def test_tether_acceptance_and_width_one():
         expected = dest.clone()
         expected[4] = residual[max(0, width - 3)]
         expected[1] = residual[width]
-        rotary = meta.positions[:, None] + torch.arange(3, device="cuda")
-        if width == 1:
-            rotary = meta.positions[:, None].expand(-1, 3)
-            meta = replace(meta, rotary_positions=None)
-        else:
-            meta = replace(meta, rotary_positions=rotary)
-        expected_positions = positions.clone()
-        expected_positions[4] = rotary[max(0, width - 3)]
-        expected_positions[1] = rotary[width]
         save(residual, count, meta)
-        torch.testing.assert_close(positions, expected_positions, rtol=0, atol=0)
         gathered = torch.empty((3, 8192), device="cuda", dtype=torch.bfloat16)
         gather_rows(save.target_residual, rows, gathered)
         torch.testing.assert_close(gathered, expected[rows], rtol=0, atol=0)
@@ -80,11 +70,10 @@ def test_tether_acceptance_and_width_one():
         with torch.cuda.graph(graph):
             save(residual, count, meta)
             gather_rows(save.target_residual, rows, gathered)
-        graphs.append((graph, residual, count, meta, rows, gathered, expected, expected_positions))
+        graphs.append((graph, residual, count, meta, rows, gathered, expected))
 
-    for graph, residual, count, meta, rows, gathered, expected, expected_positions in graphs * 2:
+    for graph, residual, count, meta, rows, gathered, expected in graphs * 2:
         dest.fill_(-7)
-        positions.fill_(-1)
         gathered.fill_(float("nan"))
         allocated = torch.cuda.memory_allocated()
         graph.replay()
@@ -92,7 +81,30 @@ def test_tether_acceptance_and_width_one():
         assert torch.cuda.memory_allocated() == allocated
         torch.testing.assert_close(gathered, expected[rows], rtol=0, atol=0)
         torch.testing.assert_close(dest, expected, rtol=0, atol=0)
-        torch.testing.assert_close(positions, expected_positions, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("with_offset", [False, True])
+def test_tether_queries_start_at_last_consumed_position(with_offset):
+    # Unit inputs make the RMS normalization exact after the BF16 cast.
+    device = "cuda"
+    batch, slots, heads, kv_heads, dim, half = 4, 7, 8, 2, 256, 32
+    raw = torch.ones((batch * slots, heads * dim), device=device, dtype=torch.bfloat16)
+    norm = torch.zeros(dim, device=device, dtype=raw.dtype)
+    freq = 10_000_000.0 ** (-torch.arange(half, device=device).float() / half)
+    before = torch.tensor([0, 1, 65, 4097], device=device, dtype=torch.int64)
+    offset = torch.tensor([0, 3, -2, 17], device=device, dtype=torch.int64)
+    out = torch.empty((batch, kv_heads, slots * heads // kv_heads, dim), device=device, dtype=raw.dtype)
+    _tether_q_norm_partial_rope_kernel[(batch * slots, heads)](
+        raw, norm, freq, before, offset, out, 1e-6, slots, heads, kv_heads, dim, half, with_offset, num_warps=4
+    )
+    anchors = [0, 3, 62, 4113] if with_offset else [0, 0, 64, 4096]
+    angles = (torch.tensor(anchors, device=device)[:, None] + torch.arange(slots, device=device))[:, :, None] * freq
+    cos = angles.cos().bfloat16().float()
+    sin = angles.sin().bfloat16().float()
+    rotated = torch.cat((cos - sin, sin + cos), dim=-1).bfloat16()
+    result = out.view(batch, heads, slots, dim)
+    torch.testing.assert_close(result[..., :2 * half], rotated[:, None].expand(-1, heads, -1, -1), rtol=0, atol=0)
+    assert (result[..., 2 * half:] == 1).all()
 
 
 @pytest.mark.parametrize("splits", [1, 4, 8, 16])
@@ -175,3 +187,52 @@ def test_tether_ple_history_and_inactive_rows():
     assert torch.equal(mailbox[:-1], hashes.flatten()) and mailbox[-1] == 97
     _tether_ple_publish_inactive_op(mailbox, sequence + 1, 1024)
     assert (mailbox[:-1] == -1).all() and mailbox[-1] == 98
+
+
+def test_tether_native_dense_activations_with_uncalibrated_projection():
+    from b12x.preparation import PreparationSession
+    from ignition.preparation.scratch import ScratchArena
+    from hyperflare_recipes.components.tether import _tether_projection
+    from hyperflare_recipes.components.vocabulary import nvfp4_draft_projection
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    x = torch.randn((7, 2048), device=device, dtype=torch.bfloat16)
+    weight = nvfp4_draft_projection(torch.eye(2048, device=device, dtype=x.dtype))
+    assert weight.activation_global_scale is None
+    with PreparationSession(device=device, autotune=False) as session:
+        session.native_dense_activations = True
+        workspace = ScratchArena(device)
+        projection = _tether_projection(x, weight, torch.empty_like(x), session=session,
+                                        name="tether.tok_in_proj", workspace=workspace)
+        workspace.finalize()
+        torch.testing.assert_close(projection(x), x, rtol=0, atol=0)
+
+
+def test_tether_ple_staging_matches_loaded_target():
+    from hyperflare_recipes.recipes.qwen38.checkpoint import inspect_qwen38_checkpoint
+    from hyperflare_recipes.recipes.qwen38.ple import PLETable
+    from hyperflare_recipes.recipes.qwen38.tether import TetherPLEChannel
+
+    snapshot = os.environ.get("FLARE_QWEN4_SNAPSHOT")
+    if not snapshot:
+        pytest.skip("set FLARE_QWEN4_SNAPSHOT to a Qwen4-35B-A3B checkpoint")
+    manifest = inspect_qwen38_checkpoint(snapshot)
+    tokens = 256
+    target_table = PLETable.load(manifest, torch.device("cuda", 0), tokens=tokens)
+    try:
+        channel = TetherPLEChannel.allocate(target_table, max_tokens=tokens, max_batch=2)
+        try:
+            assert channel.weights.shape == target_table.weights.shape
+            assert channel.weights.data_ptr() != target_table.weights.data_ptr()
+            assert channel.hashes.shape == target_table.hashes.shape
+            assert channel.hashes.data_ptr() != target_table.hashes.data_ptr()
+            fp8 = target_table.scales is None
+            if not fp8:
+                assert channel.scales.shape == target_table.scales.shape
+                assert channel.scales.data_ptr() != target_table.scales.data_ptr()
+            assert channel.staging_bytes == QWEN4_35B_GEOMETRY.ple_staging_bytes(tokens, fp8=fp8)
+        finally:
+            torch.cuda.synchronize()
+            channel.close()
+    finally:
+        target_table.close()

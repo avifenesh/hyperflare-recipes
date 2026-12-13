@@ -248,6 +248,8 @@ class TetherPLEChannel:
 
     @classmethod
     def allocate(cls, target_table, *, max_tokens: int, max_batch: int, host_allocator=None) -> TetherPLEChannel:
+        from .geometry import QWEN4_35B_GEOMETRY
+
         device = target_table.weights.device
         heads = target_table.layout.caps.head_count
         shape = (max_tokens * heads + 1,)
@@ -264,7 +266,7 @@ class TetherPLEChannel:
             weights = torch.zeros_like(target_table.weights)
             scales = None if target_table.scales is None else torch.zeros_like(target_table.scales)
             hashes = torch.full((max_tokens, heads), -1, dtype=torch.int64, device=device)
-            return cls(
+            channel = cls(
                 target_table=target_table,
                 weights=weights,
                 scales=scales,
@@ -273,6 +275,10 @@ class TetherPLEChannel:
                 ready=ready,
                 max_batch=max_batch,
             )
+            expected = QWEN4_35B_GEOMETRY.ple_staging_bytes(max_tokens, fp8=scales is None)
+            if channel.staging_bytes != expected:
+                raise ValueError(f"Tether PLE allocated {channel.staging_bytes} device bytes, expected {expected}")
+            return channel
         except BaseException:
             mailbox.close()
             raise

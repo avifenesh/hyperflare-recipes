@@ -20,7 +20,6 @@ class TetherConfig:
     tether_version: int
     hidden_size: int
     hc_count: int
-    use_anchor_residual: bool
     d_draft: int
     intermediate_size: int
     layers: int
@@ -223,7 +222,6 @@ class TetherConfig:
             tether_version=version,
             hidden_size=hidden_size,
             hc_count=hc_count,
-            use_anchor_residual=bool(raw.get("use_anchor_residual", False)),
             d_draft=d_draft,
             intermediate_size=intermediate_size,
             layers=layers,
@@ -259,9 +257,10 @@ class TetherConfig:
             split_swiglu_proj=bool(raw.get("split_swiglu_proj", False)),
         )
 
-    def validate_shard(self, shard) -> None:
-        if shard.world_size != 1:
-            raise ValueError("Zero-KV Tether currently targets single-rank (TP1) serving")
+    @staticmethod
+    def validate_world_size(world_size: int | None) -> None:
+        if world_size not in (None, 1):
+            raise ValueError("Tether requires unsharded target state on one GPU (TP1)")
 
     def validate_context(self, context: int) -> None:
         if type(context) is not int or context <= 0:

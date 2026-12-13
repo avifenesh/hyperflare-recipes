@@ -83,8 +83,8 @@ class HybridStateLayout(StateLayout):
         ring = 0
         if speculative_tokens and (draft_config is None or is_tether):
             add("target_residual", (g.residual_width,), torch.bfloat16)
-            add("target_residual_position", (3,), torch.int64)
         if speculative_tokens and draft_config is None:
+            add("target_residual_position", (3,), torch.int64)
             ring = qsa_geometry.raw_ring_capacity
             add("draft_raw_keys", qsa_geometry.raw_k_ring_shape, torch.bfloat16)
             add("draft_raw_positions", qsa_geometry.raw_logical_positions_shape, torch.int64)

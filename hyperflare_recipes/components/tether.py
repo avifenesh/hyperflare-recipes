@@ -13,6 +13,7 @@ import torch
 import triton
 import triton.language as tl
 
+from b12x.gemm.blockscaled import NVFP4LinearWeight
 from hyperflare_recipes.components.candidate_selector import PreparedCandidateSelector
 from hyperflare_recipes.components.embedding import PreparedShardedEmbedding
 from hyperflare_recipes.components.linear import UnquantizedProjection, prepare_projection
@@ -26,6 +27,20 @@ from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjectio
 from ignition.components.state import gather_rows, save_hidden
 from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.persistent import persistent_copy
+
+
+def _tether_activation_mode(*weights) -> str:
+    # Tether packs BF16 weights without calibration data for quantizing activations.
+    if any(isinstance(w, NVFP4LinearWeight) and getattr(w, "activation_global_scale", None) is None for w in weights):
+        return "a16"
+    return "auto"
+
+
+def _tether_projection(source, weight, output, *, session, name, workspace):
+    return prepare_projection(
+        source, weight, output, session=session, name=name, workspace=workspace,
+        activation_mode=_tether_activation_mode(weight),
+    ).functional(session=session)
 
 
 def _norm_launch_cfg(dim: int) -> tuple[int, int]:
@@ -206,6 +221,8 @@ def _tether_q_norm_partial_rope_kernel(
     # The rotated prefix and unrotated tail have disjoint writers.
     tl.store(dst_base + cols, qn_bf16, mask=cols >= 2 * ROT_HALF)
 
+    # Training anchors slot zero at the last consumed token. The pending token
+    # at "before" supplies an embedding, while slot s uses anchor + s for RoPE.
     anc = tl.maximum(tl.load(before_ptr + b).to(tl.int64) - 1, 0)
     if HAS_ROT_OFF:
         anc = tl.maximum(anc + tl.load(rotary_off_ptr + b).to(tl.int64), 0)
@@ -704,7 +721,6 @@ class PreparedTetherContext:
     def __init__(self, pool):
         # A restored request can occupy a row backed after capture.
         self.target_residual = pool.reserved_region("target_residual")
-        self.target_position = pool.reserved_region("target_residual_position")
 
     def functional(self):
         return self
@@ -715,12 +731,6 @@ class PreparedTetherContext:
         )
         active = counts > 0
         save_hidden(residual[idx], self.target_residual, metadata.state_rows, active)
-        # Text positions use one rotary coordinate on all three axes.
-        positions = metadata.rotary_positions
-        if positions is None:
-            positions = metadata.positions[:, None]
-        accepted = positions[idx].expand(-1, 3).contiguous()
-        save_hidden(accepted, self.target_position, metadata.state_rows, active)
 
 
 def _tether_kv_splits(batch: int, window: int, k_blk: int, capability: tuple[int, int]) -> int:
@@ -774,12 +784,12 @@ class PreparedTetherCrossAttention:
         merged_ex = declaration_tensor(examples, f"{name}.merged", (self.rows, q_width), torch.bfloat16, device)
         out_ex = declaration_tensor(examples, f"{name}.out", (self.rows, config.d_draft), torch.bfloat16, device)
 
-        self.q_proj = prepare_projection(
+        self.q_proj = _tether_projection(
             src_ex, layer_weights.ctx_q_proj, q_ex, session=session, name=name + ".q_proj", workspace=workspace
-        ).functional(session=session)
-        self.o_proj = prepare_projection(
+        )
+        self.o_proj = _tether_projection(
             merged_ex, layer_weights.ctx_o_proj, out_ex, session=session, name=name + ".o_proj", workspace=workspace
-        ).functional(session=session)
+        )
 
     def rebind_pages_for_preparation(self, qsa_state) -> None:
         self.state = qsa_state
@@ -926,15 +936,15 @@ class PreparedTetherGdnReadout:
         merged_ex = declaration_tensor(examples, f"{name}.merged", (self.rows, v_width), torch.bfloat16, device)
         out_ex = declaration_tensor(examples, f"{name}.out", (self.rows, config.d_draft), torch.bfloat16, device)
 
-        self.q_proj = prepare_projection(
+        self.q_proj = _tether_projection(
             src_ex, layer_weights.gdn_q_proj, q_ex, session=session, name=name + ".q_proj", workspace=workspace
-        ).functional(session=session)
+        )
         self.z_proj = UnquantizedProjection(
             src_ex, layer_weights.gdn_z_proj, z_ex, session=session, name=name + ".z_proj"
         ).functional(session=session)
-        self.o_proj = prepare_projection(
+        self.o_proj = _tether_projection(
             merged_ex, layer_weights.gdn_o_proj, out_ex, session=session, name=name + ".o_proj", workspace=workspace
-        ).functional(session=session)
+        )
 
     def __call__(self, normed: torch.Tensor, *, state_rows: torch.Tensor, active: torch.Tensor) -> torch.Tensor:
         cfg = self.config
@@ -1078,22 +1088,22 @@ class PreparedTetherDraft:
             examples, f"{name}.hc_in", (batch, cfg.hc_count * cfg.hidden_size), torch.bfloat16, device
         )
         hc_out_ex = declaration_tensor(examples, f"{name}.hc_out", (batch, 2 * cfg.d_draft), torch.bfloat16, device)
-        self.hc_proj = prepare_projection(
+        self.hc_proj = _tether_projection(
             hc_in_ex, tw.hc_proj, hc_out_ex, session=session, name=name + ".hc_proj", workspace=workspace
-        ).functional(session=session)
+        )
 
         tok_in_ex = declaration_tensor(examples, f"{name}.tok_in", (batch, cfg.hidden_size), torch.bfloat16, device)
         tok_out_ex = declaration_tensor(examples, f"{name}.tok_out", (batch, cfg.d_draft), torch.bfloat16, device)
-        self.tok_in_proj = prepare_projection(
+        self.tok_in_proj = _tether_projection(
             tok_in_ex, tw.tok_in_proj, tok_out_ex, session=session, name=name + ".tok_in_proj", workspace=workspace
-        ).functional(session=session)
+        )
 
         if tw.ple_in_proj is not None and ple_lookup is not None:
             ple_in_ex = declaration_tensor(examples, f"{name}.ple_in", (batch, cfg.ple_embed_dim), torch.bfloat16, device)
             ple_out_ex = declaration_tensor(examples, f"{name}.ple_out", (batch, cfg.d_draft), torch.bfloat16, device)
-            self.ple_in_proj = prepare_projection(
+            self.ple_in_proj = _tether_projection(
                 ple_in_ex, tw.ple_in_proj, ple_out_ex, session=session, name=name + ".ple_in_proj", workspace=workspace
-            ).functional(session=session)
+            )
         else:
             self.ple_in_proj = None
 
@@ -1168,16 +1178,16 @@ class PreparedTetherDraft:
             else:
                 conv_a_proj = conv_m_proj = None
 
-            blk_qkv = prepare_projection(
+            blk_qkv = _tether_projection(
                 row_src_ex, lw.blk_qkv_proj, qkv_ex, session=session, name=lprefix + ".blk_qkv", workspace=workspace
-            ).functional(session=session)
-            blk_o = prepare_projection(
+            )
+            blk_o = _tether_projection(
                 row_src_ex, lw.blk_o_proj, blk_out_ex, session=session, name=lprefix + ".blk_o", workspace=workspace
-            ).functional(session=session)
+            )
             blk_adj = (
-                prepare_projection(
+                _tether_projection(
                     row_src_ex, lw.blk_adj_proj, adj_out_ex, session=session, name=lprefix + ".blk_adj", workspace=workspace
-                ).functional(session=session)
+                )
                 if k_blk > 1
                 else None
             )
@@ -1189,6 +1199,7 @@ class PreparedTetherDraft:
                 mlp_out_ex,
                 session=session,
                 name=lprefix + ".mlp",
+                activation_mode=_tether_activation_mode(lw.mlp.gate_up, lw.mlp.down),
                 workspace=workspace,
             ).functional(session=session)
 
@@ -1207,9 +1218,9 @@ class PreparedTetherDraft:
         out_hid_ex = declaration_tensor(
             examples, f"{name}.out_hid", (self.rows, cfg.hidden_size), torch.bfloat16, device
         )
-        self.out_proj = prepare_projection(
+        self.out_proj = _tether_projection(
             row_src_ex, tw.out_proj, out_hid_ex, session=session, name=name + ".out_proj", workspace=workspace
-        ).functional(session=session)
+        )
 
         head_local_ex = declaration_tensor(
             examples, f"{name}.local_logits", (self.rows, scratch.local_vocabulary_size), torch.bfloat16, device
@@ -1257,12 +1268,9 @@ class PreparedTetherDraft:
         sel_in_ex = declaration_tensor(
             examples, f"{name}.sel_in", (batch, k_blk, cfg.d_draft), torch.bfloat16, device
         )
-        # The fused walk bounds candidates by the successor table length.
-        # Keep padding in checkpoint storage but exclude it from proposals.
-        selector = dict(tw.selector, successor=tw.selector["successor"][:valid_vocab])
         self.selector = PreparedCandidateSelector(
             sel_in_ex,
-            selector,
+            tw.selector,
             top_k=self.top_k,
             session=session,
             name=name + ".selector",
@@ -1498,13 +1506,9 @@ class PreparedTetherDraft:
                 )
             h, normed = h_next, normed_next
 
-        # `normed` is now `u_normed = final_norm(h)`!
         u_normed = normed
         projected = self.out_proj(u_normed)
-        if cfg.use_anchor_residual:
-            base_hidden = anchor_hidden[:, : cfg.hidden_size].unsqueeze(1).expand(b, k_blk, -1).reshape(rows, -1) + projected
-        else:
-            base_hidden = tether_zc_rmsnorm(projected, tw.pre_head_norm, eps)
+        base_hidden = tether_zc_rmsnorm(projected, tw.pre_head_norm, eps)
 
         if self.shortlist_output:
             local_logits = self.head(base_hidden)

@@ -209,15 +209,184 @@ def test_packed_prefill_slot_mapping_and_endpoints():
         assert pool.ple_history[4].tolist() == [3063, 3064]
         assert mapping[:65].tolist() == [577, 128, 129, 130] + list(range(775, 836))
 
-        # A stale middle upload must leave its replacement and all committed state intact.
-        inputs.row_generations[1] -= 1
+        # Each failed packed launch must leave the prefix and any replacement intact.
         inputs.token_ids[:65].fill_(999)
-        graph.replay()
-        assert requests.status.tolist() == [1, 0, 3, 3]
-        assert requests.error_code.tolist() == [0, 0, 32, 32]
-        assert pool.consumed_tokens[1:5, 0].tolist() == [131, 0, 66, 68]
-        assert pool.ple_history[4].tolist() == [3063, 3064]
-        assert pool.last_hidden[1:5, 0].tolist() == [3, 11, 0, 64]
-        assert sample[:, 0].tolist() == [0, 0, 0, 0]
+        for fault in ("stale", "terminal", "long", "empty", "overflow", "live", "duplicate", "pending"):
+            inputs.live_rows.fill_(3)
+            inputs.row_slot_ids[:3].copy_(torch.tensor([2, 0, 3], device=device))
+            inputs.row_generations[:3].copy_(torch.tensor([13, 11, 14], device=device))
+            inputs.query_lengths[:3].copy_(torch.tensor([1, 3, 61], device=device))
+            requests.status.copy_(torch.tensor([1, 0, 1, 1], device=device))
+            requests.error_code.zero_()
+            requests.pending_token.fill_(-1)
+            pool.consumed_tokens[1, 0] = 131
+            if fault == "stale":
+                inputs.row_generations[1] -= 1
+            elif fault == "terminal":
+                requests.status[0] = 2
+            elif fault == "long":
+                inputs.query_lengths[2] = 129
+            elif fault == "empty":
+                inputs.query_lengths[1] = 0
+            elif fault == "overflow":
+                pool.consumed_tokens[1, 0] = 254
+            elif fault == "live":
+                inputs.live_rows.fill_(5)
+            elif fault == "duplicate":
+                inputs.row_slot_ids[1] = 2
+                inputs.row_generations[1] = 13
+            else:
+                requests.pending_token[0] = 0
+
+            before = pool.backing.clone()
+            pending = requests.pending_token.clone()
+            graph.replay()
+            untouched = fault in ("stale", "terminal", "duplicate")
+            status = 2 if fault == "terminal" else 1 if untouched else 3
+            assert requests.status.tolist() == [status, 0, 3, 3], fault
+            assert requests.error_code.tolist() == [0 if untouched else 32, 0, 32, 32], fault
+            assert torch.equal(requests.pending_token, pending), fault
+            assert torch.equal(pool.backing, before), fault
+            assert not sample.count_nonzero(), fault
     finally:
         graph.reset()
+
+
+@pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="explicit CUDA assignment required")
+@torch.no_grad()
+def test_packed_mtp_feedback_and_singleton_image_share_request_state():
+    from hyperflare_recipes.recipes.qwen38.draft_state import DraftMetadata, prefill_history
+    from hyperflare_recipes.recipes.qwen38.geometry import QWEN4_35B_GEOMETRY as geometry
+    from hyperflare_recipes.recipes.qwen38.speculative_state import PreparedVerificationState
+    from hyperflare_recipes.recipes.qwen38.vision_state import PreparedEmbeddingInjection, VisionFeatureState
+
+    device = torch.device("cuda", 0)
+    pool = HybridStatePool.allocate(5, device, geometry=geometry, speculative_tokens=7)
+    requests = DeviceRequestState.allocate(device, consumed_tokens=pool.consumed_tokens[1:, 0],
+                                           ple_history=pool.ple_history[1:])
+    inputs = DecoderInputs.allocate(device, context=256, vision=True)
+    inputs.request_state_rows[:, 0] = torch.arange(1, 5, device=device)
+    inputs.page_tables.copy_(torch.arange(16, device=device).view(4, 4))
+    tables = inputs.page_tables + 16
+    hidden = torch.zeros((512, geometry.hidden_size), dtype=torch.bfloat16, device=device)
+    residual = torch.arange(512, device=device).bfloat16()[:, None].expand(512, geometry.residual_width).contiguous()
+    saved, rope = pool.region("target_residual"), pool.region("target_residual_position")
+    features = VisionFeatureState.allocate(device, image_slots=1, feature_slot=inputs.vision_feature_slot,
+                                            width=geometry.hidden_size)
+    injection = PreparedEmbeddingInjection(features, requests, inputs.vision_token_indices, inputs.row_slot_ids,
+        inputs.row_generations, inputs.query_lengths, inputs.live_rows, hidden)
+    injection.prepare()
+    injection.functional()
+
+    def capture(step):
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            step()
+        stream.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            step()
+        return graph
+
+    def prefill(rows):
+        state = PreparedDecoderState(inputs, requests, pool, tokens=512, rows=rows, mode="prefill",
+                                     packed_width=128 if rows > 1 else None)
+        state.prepare_hidden(hidden, hidden[:rows])
+        state.prepare_residual(residual)
+        state.functional()
+        draft = DraftMetadata(tokens=512, rows=rows, context=256, device=device,
+                              residual_width=geometry.residual_width).functional()
+        observed = []
+
+        def step():
+            errors = injection.validate() if rows == 1 else None
+            runtime = state.begin_runtime()
+            previous = prefill_history(runtime, saved, rope)
+            if rows == 1:
+                injection.inject(hidden, errors)
+            state.finish_runtime(runtime, hidden, residual)
+            observed[:] = [draft.prefill(runtime, residual, *previous, tables)]
+
+        return capture(step), observed
+
+    image, image_feedback = prefill(1)
+    packed, feedback = prefill(4)
+    candidates = torch.full((4, 8), 99, dtype=torch.int64, device=device)
+    accepted = torch.ones(4, dtype=torch.int32, device=device)
+    verification = PreparedVerificationState(inputs, requests, pool, candidates, accepted, width=2, rows=4)
+    verification.functional()
+    tokens = torch.empty(8, dtype=torch.int64, device=device)
+    positions = torch.empty_like(tokens)
+
+    def verify():
+        runtime = verification.begin_runtime(candidates)
+        tokens.copy_(runtime.ple.token_ids)
+        positions.copy_(runtime.qsa.query_positions)
+
+    decode = capture(verify)
+    try:
+        for slot in range(4):
+            requests.admit(slot, RequestAdmission(11 + slot, 9), list(range(68)),
+                           consumed_tokens=64 if slot == 2 else 0)
+        inputs.live_rows.fill_(1)
+        inputs.row_slot_ids[0] = 1
+        inputs.row_generations[0] = 12
+        inputs.query_lengths[0] = 2
+        inputs.token_ids[:2].copy_(torch.tensor([100, 248056], device=device))
+        inputs.prefill_positions[:2].copy_(torch.tensor([[0, 0, 0], [1, 2, 3]], device=device))
+        inputs.vision_token_indices.fill_(-1)
+        inputs.vision_token_indices[1] = 0
+        features.feature_slot.fill_(0)
+        features.generation[1] = 12
+        features.count[1] = 1
+        features.arena[0, 0].fill_(17)
+        image.replay()
+        assert pool.last_hidden[2, 0].item() == 17
+        assert image_feedback[0].qsa.query_start_loc.tolist() == [0, 1]
+        assert rope[2].tolist() == [1, 2, 3]
+        image_state = pool.backing[2].clone()
+
+        # Continue a prefix in slot 2 alongside a fresh one-token row and a fresh
+        # three-token row. Singleton feature uploads are stale in the shared buffers.
+        inputs.vision_token_indices.fill_(999)
+        inputs.live_rows.fill_(3)
+        inputs.row_slot_ids[:3].copy_(torch.tensor([2, 0, 3], device=device))
+        inputs.row_generations[:3].copy_(torch.tensor([13, 11, 14], device=device))
+        inputs.query_lengths[:3].copy_(torch.tensor([2, 1, 3], device=device))
+        inputs.token_ids[:6].copy_(torch.arange(201, 207, device=device))
+        inputs.prefill_positions[:6].copy_(torch.tensor([64, 65, 0, 0, 1, 2], device=device)[:, None])
+        saved[3].fill_(42)
+        rope[3].copy_(torch.tensor([63, 60, 61], device=device))
+        packed.replay()
+        result = feedback[0]
+        assert result.qsa.query_start_loc.tolist() == [0, 2, 2, 4, 4]
+        assert result.token_ids[:4].tolist() == [201, 202, 205, 206]
+        assert result.hidden[:4, 0].tolist() == [42, 0, 3, 4]
+        assert result.qsa.rope_positions[:4].tolist() == [[63, 60, 61], [64] * 3, [0] * 3, [1] * 3]
+        assert result.qsa.slot_mapping[:4].tolist() == [24 * 64 + 63, 25 * 64, 28 * 64, 28 * 64 + 1]
+        assert saved[1:, 0].tolist() == [2, 1, 1, 5]
+        assert torch.equal(image_state, pool.backing[2])
+
+        # A pending token, including ID zero, belongs to verification, never prefill.
+        requests.pending_token.copy_(torch.arange(4, device=device))
+        inputs.live_rows.fill_(4)
+        inputs.row_slot_ids.copy_(torch.arange(4, device=device))
+        inputs.row_generations.copy_(torch.arange(11, 15, device=device))
+        decode.replay()
+        assert requests.status.tolist() == [1] * 4
+        assert tokens.tolist() == [0, 99, 1, 99, 2, 99, 3, 99]
+        assert positions.tolist() == [1, 2, 2, 3, 66, 67, 3, 4]
+
+        inputs.live_rows.fill_(3)
+        inputs.row_slot_ids[:3].copy_(torch.tensor([2, 0, 3], device=device))
+        inputs.row_generations[:3].copy_(torch.tensor([13, 11, 14], device=device))
+        inputs.query_lengths[:3].copy_(torch.tensor([2, 1, 3], device=device))
+        committed = pool.backing.clone()
+        packed.replay()
+        assert requests.status.tolist() == [3, 1, 3, 3]
+        assert not result.qsa.query_start_loc.count_nonzero()
+        assert torch.equal(pool.backing, committed)
+    finally:
+        for graph in (image, packed, decode):
+            graph.reset()

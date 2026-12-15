@@ -341,6 +341,21 @@ def prefill_variants(
     return ((kind, True),)
 
 
+def decoder_graph_shapes(prefills, decodes, scoring, *, terminal=(), packed=()):
+    """Yield kind, sampling, batch, per-request width and packed capacity.
+
+    Scored requests use one prompt per graph. Only unscored terminal prompts
+    can share a packed launch, even when scoring is present in the catalog.
+    """
+    for kind, mode, capacities in prefill_modes(prefills, decodes, scoring):
+        for capacity in capacities:
+            batch, width = (1, capacity) if mode == "prefill" else (capacity, 1)
+            for graph_kind, sample in prefill_variants(kind, capacity, terminal):
+                yield graph_kind, sample, batch, width, 0
+    for batch, width, tokens in packed:
+        yield "terminal_prefill", True, batch, width, tokens
+
+
 def terminal_prefill_capacities(
     prefill_capacities: tuple[int, ...],
     *,

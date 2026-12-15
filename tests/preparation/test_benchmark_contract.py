@@ -69,10 +69,27 @@ def test_rmsnorm_race_restores_private_operands(monkeypatch):
     assert torch.equal(source, sentinel) and (output == -1).all()
 
 
-# Fixed or pinned declarations, collectives with plan-owned benchmarks, and
-# temporary tracked exceptions (such as components.dense_epilogues:
-# PreparedFusedSwiGLUDown, which does not yet supply benchmark_call).
-# Scope exceptions to exact per-owner/plan counts, not a file: adding a
+def test_tether_ple_lookup_has_only_one_candidate():
+    """A second lookup implementation would require a private benchmark fixture."""
+    from b12x.sequence import ple_embedding
+
+    from hyperflare_recipes.recipes.qwen38.geometry import QWEN4_35B_GEOMETRY as model
+    from hyperflare_recipes.recipes.qwen38.ple import _caps
+
+    config = dict(
+        eos_token_id=248044, vocab_size=model.vocab_size, ngram_size=3, heads_per_ngram=8,
+        ngram_vocab_size_base=model.ple_base_table_size, ple_embed_dim=model.ple_embed_dim,
+        make_ngram_vocab_size_divisible_by=model.ple_table_alignment,
+    )
+    for quant_mode in ("nvfp4_group16", "fp8_e4m3_per_tensor"):
+        for batch in (1, 2, 16):
+            plan = ple_embedding.plan(_caps(config, "cuda:0", batch, batch, quant_mode=quant_mode))
+            space = plan.contract.configure(plan.query, device=None)
+            assert [candidate.backend for _, candidate in plan.contract.iterate(space)] == ["triton"]
+
+
+# Fixed or pinned declarations and collectives with plan-owned benchmarks.
+# Scope entries to exact per-owner/plan counts, not a file: adding a
 # benchmark to one declaration makes its allowlist entry stale and fails the
 # check rather than silently excusing an unrelated omission.
 _REVIEWED: dict[str, dict[str, int]] = {
@@ -88,12 +105,13 @@ _REVIEWED: dict[str, dict[str, int]] = {
         "PreparedVarlenGather": 1,
     },
     "components.compressed_mla": {"PreparedCompressedCacheWriter": 1},
-    "components.dense_epilogues": {"PreparedFusedSwiGLUDown": 1},  # temporary tracked exception
     "components.embedding": {"PreparedEmbedding": 1},
     "components.fp8_indexer": {"PreparedFP8Indexer:self.query_plan": 1},
     "components.gated_delta": {"PreparedGDN:self.fused_verify_plan": 1},
     "components.gdn_prefill_sm103": {"PreparedGdnPrefill:plan": 1},
     "components.head_exchange": {"PreparedLseReduceScatter": 1},
+    "components.inkling2_router_ops": {"PreparedInkling2SplitKRouter": 1},
+    "components.inkling2_vec_residual": {"PreparedVecResidualMix": 1},
     "components.linear": {
         "QuantizedProjection:self.quantizer_plan": 1,
         "BatchedQuantizedProjection:plan": 1,
@@ -150,6 +168,7 @@ _REVIEWED: dict[str, dict[str, int]] = {
     "recipes.qwen38.attention": {"PreparedAttention:self.writer": 1},
     "recipes.qwen38.ple": {"PreparedPLE:plan": 1},
     "recipes.qwen38.qsa_sharded": {"PreparedShardedQSA:self.select_plan": 1},
+    "recipes.qwen38.tether": {"PreparedTetherPLELookup": 1},  # Fixed Triton lookup verified above.
 }
 
 

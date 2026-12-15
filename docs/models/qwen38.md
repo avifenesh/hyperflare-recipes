@@ -17,7 +17,7 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   native MXFP8 vocabulary heads are
   loaded directly and shared across target decoding, prompt logprobs, prefix
   resume, MTP (without synthesizing an NVFP4 draft head), and DFlash2
-  (`--draft-head-quantization` requires BF16 checkpoint `lm_head`).
+  (DFlash2 draft head conversion requires BF16 checkpoint `lm_head`).
   Qwen PLE n-gram tables (26.8 GiB for Flash Next) store once in the core and
   deliver indirectly into GPU row buffers before layer 1; Helios reads from disk
   by default (sharing reader and row cache across local GPUs) or from host RAM
@@ -32,7 +32,7 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   taps averaged hyperconnection layers 5/15/25/35/45, five 2,048-token draft
   rings); rejects `--mixed-prefill` and YaRN contexts `> 262,144`.
   `--online-mxfp8` and `--draft-head-quantization nvfp4|mxfp8` require
-  `--speculative-method dflash2`; `--mtp-expert-quantization nvfp4` requires
+  DFlash2 or Qwen4 Tether. `--mtp-expert-quantization nvfp4` requires
   `--speculative-method mtp`. `--online-mxfp8` defaults to
   `--online-mxfp8-scope draft` (converting eligible BF16 DFlash2 draft
   projections while leaving target and `lm_head` weights at checkpoint
@@ -49,22 +49,42 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   with 15 zero pad rows into one `[E + 16, H]` `router_and_gate` projection per
   layer.
 - **Recipe-specific options (`Qwen38Parameters`):**
-  - `--packed-prefill` adds terminal prefill graphs for concurrent text prompts
-    with up to 128 remaining tokens per request. It defaults to off and requires
-    TP1, `--language-model-only`, `--no-mtp` and a chunk large enough for a full
-    batch. At concurrency 64 with a 4,096-token chunk, the catalog adds batches
-    of 4, 8 and 16. Singleton and scored prefill retain their ordinary graphs.
-    The recipe keeps only shared catalog entries with storage for every
-    lane at full width. The CLI rejects settings with no eligible entry.
-    On GB10, Qwen4-35B-A3B NVFP4 replay covered unequal lengths, inactive
-    lanes and continuations after 63 and 4,096 tokens. With ordered expert
-    reductions for diagnosis, one and several live rows in the same packed
-    graph matched for all 13 requests. Ordinary singleton prefill logits
-    differed by up to 3.33% relative L2 with the single-row final layer
-    and matched when that optimization was disabled for comparison. The
-    next decode logits matched with equal input tokens. Default reductions
-    vary across repeated singleton launches. Generated tokens can differ.
-    Qwen3.8-Flash-Next packed serving remains unverified.
+  - `--packed-prefill` lets TP1 serve the final 1–128 tokens of several
+    text prompts in one graph. It defaults to off. The chunk must fit the
+    full batch at 128 tokens per request. Concurrency 2 or 3 uses a batch
+    of 2. At concurrency 64 with a 4,096-token chunk, the catalog adds
+    batches of 4, 8 and 16. The CLI rejects settings that fit no batch.
+    - MTP can stay enabled. A fresh prompt of length P contributes P−1
+      draft pairs. A continuation starts with the saved target residual
+      and rotary position for its own request. `--include-no-mtp` also
+      prepares packed graphs without speculation.
+    - Image and prompt-logprob requests use singleton graphs in the same
+      catalog. Packed graphs take rotary positions when the image frontend
+      is present and omit image feature slots and indices.
+    - Every live row needs a distinct running slot, a matching generation,
+      no pending sample and enough context for its segment. An invalid row
+      rejects the batch before any prefix advances. Only running requests
+      with matching generations receive the error.
+    - GB10 qualification on Qwen4-35B-A3B NVFP4 covers native serving
+      with four concurrent requests, a 512-token chunk and one image slot.
+      The same exported core served packed text alongside image prompts
+      with one MTP draft token and with MTP disabled. A DFlash2 export
+      served both kinds of prompts with five draft tokens. Tether has
+      graph contract coverage only for packed prefill.
+    - Replay covered a one-token prompt and continuations after 63 and
+      4,096 tokens. With ordered expert reductions, one and three live
+      text rows in the same packed graph gave identical prefill logits.
+      With MTP, the saved hidden vectors, residuals, draft keys and pending
+      tokens also matched through three verification rounds with a fourth
+      request carrying an image.
+    - Without MTP, one and several live rows matched on all 13 requests
+      with ordered reductions. The ordinary singleton graph differed by
+      up to 3.33% relative L2 in prefill logits. Disabling its single-row
+      final layer removed that difference. Both changes were diagnostic
+      code edits, unavailable as CLI modes. Default reductions vary across
+      repeated runs and generated tokens can differ.
+    - `qualify/graph_execution.py` does not replay packed graphs.
+      Qwen3.8-Flash-Next packed serving remains unverified.
   - `--mixed-prefill`: captures mixed prompt/decode graphs (disabled by default;
     incompatible with `--force-moe-decode-a16`, `--enable-offload`, and
     `dflash2`).
@@ -125,6 +145,52 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   `qwen4-35b-a3b` RoCE sharded QSA, SM120 TP2 A4 prefill, and checkpoint-native
   MXFP8 `lm_head` GPU export and serving remain open in
   [docs/TODO.txt](../TODO.txt).
+
+### Qwen4 Tether on one GPU
+
+`--speculative-method tether` selects a parallel drafter for Qwen4-35B-A3B.
+It reads target attention pages and gated delta network state at the layers
+specified by the checkpoint. Each request retains the last accepted target
+residual. Tether has no draft KV ring. The drafter weights, proposal scratch
+and optional head still consume memory.
+
+For a cached prefix of length `n`, training pairs the residual at `n - 1`
+with the pending token at `n`. Draft query `s` rotates at `n - 1 + s`, plus the
+request's rotary offset. Verification starts at `n`. The target tokenizer
+assigns IDs 0 through 248,076, including its added tokens. The checkpoint
+pads the embedding and head to 248,320 rows. Tether excludes the unassigned
+rows 248,077 through 248,319 from proposals and successor scores.
+
+Pass a local directory containing `config.json` and `model.safetensors` with
+`--draft-checkpoint`. The default projection format is BF16. Select either
+`--draft-projection-quantization nvfp4` or `--online-mxfp8` to convert eligible
+draft projections. NVFP4 projections without an activation scale use BF16
+activations even with `--native-dense-activations`. Quantizing the drafter
+can change its proposals. The optional `--draft-head-quantization nvfp4` builds a
+separate proposal head from BF16 or checkpoint-native MXFP8. The target
+keeps its verification head. `--tether-ple` enables the trained n-gram
+projection and a second embedding request channel over the target table.
+Helios requires both channels to hold the largest graph. A Tether draft
+publishes one lookup per request and marks the remaining tokens in the
+graph inactive. Prefill and width-one decode mark the entire graph inactive
+on that channel. Both channels signal completion on every graph that uses
+the table.
+
+For the [Tether v4 checkpoint](https://huggingface.co/Avifenesh/Qwen4-35B-A3B-Tether)
+and a local Qwen4-35B-A3B NVFP4 target snapshot in `TARGET`, run
+
+```bash
+hf download Avifenesh/Qwen4-35B-A3B-Tether config.json model.safetensors \
+  --revision c394ae253056d411d9d504c40720f21747ad2074 --local-dir ./tether
+ignition export "$TARGET" --gpus 0 --max-concurrency 2 --prefill-chunk-size 256 \
+  --speculative-method tether --draft-checkpoint ./tether --mtp-draft-tokens 7 \
+  --tether-ple --draft-head-quantization nvfp4 \
+  --autotune-effort off
+```
+
+Tether requires TP1 and separate prefill graphs. The checkpoint determines
+the maximum block width. The example targets SM121 with seven proposals and
+up to two active requests. Existing MTP and DFlash2 exports keep their defaults.
 
 ## `qwen38_dense` (`qwen3.8-27b`, `qwen3.8-27b-qad`)
 

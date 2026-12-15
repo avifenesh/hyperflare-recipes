@@ -43,7 +43,9 @@ def _validate_packed(Slots, Epochs, Live, Lengths, Generation, Status, Error, Pe
               ROWS: tl.constexpr, TOKENS: tl.constexpr, CONTEXT: tl.constexpr,
               CONSUMED_STRIDE: tl.constexpr, SLOTS: tl.constexpr = 4):
     # Dropping an interior row would shift all later offsets into the uploaded tokens.
-    # Validate the entire span in one program before gather reads request status.
+    # Both ordinary and draft prefill require an active slot in the uploaded epoch
+    # with no pending sample. Image features are consumed by singleton graphs.
+    # Reject the span before gather, leaving replacement and terminal slots alone.
     slots = tl.arange(0, SLOTS)
     rows = tl.arange(0, ROWS)
     live = tl.load(Live)
@@ -58,7 +60,7 @@ def _validate_packed(Slots, Epochs, Live, Lengths, Generation, Status, Error, Pe
     consumed = tl.load(Consumed + slots * CONSUMED_STRIDE)
     valid = current & (counts == 1) & (length > 0) & (length <= TOKENS)
     valid &= (consumed >= 0) & (consumed <= CONTEXT - length) & (tl.load(Pending + slots) < 0)
-    if tl.sum(valid.to(tl.int32), 0) != live:
+    if (live > ROWS) | (tl.sum(valid.to(tl.int32), 0) != live):
         tl.store(Status + slots, 3, current)
         tl.store(Error + slots, 32, current)
 
@@ -216,10 +218,11 @@ def _residual_checkpoint(Source, Saved, Rope, SavedRope, Slots, Active, Cu,
     src_row = 0 if SINGLE_ROW else (end - 1)
     value = tl.load(Source + src_row * RESIDUAL + channel, active & (channel < RESIDUAL), other=0)
     tl.store(Saved + state_row * SAVED_STRIDE + channel, value, active & (channel < RESIDUAL))
-    if tile == 0:
-        axes = tl.arange(0, 4)
-        rope = tl.load(Rope + (end - 1) * 3 + axes, active & (axes < 3), other=-1)
-        tl.store(SavedRope + state_row * ROPE_STRIDE + axes, rope, active & (axes < 3))
+    if SavedRope is not None:
+        if tile == 0:
+            axes = tl.arange(0, 4)
+            rope = tl.load(Rope + (end - 1) * 3 + axes, active & (axes < 3), other=-1)
+            tl.store(SavedRope + state_row * ROPE_STRIDE + axes, rope, active & (axes < 3))
 
 
 
@@ -312,9 +315,8 @@ class PreparedDecoderState:
         if packed_width is not None:
             if (mode != "prefill" or rows < 2 or rows & (rows - 1)
                     or type(packed_width) is not int or packed_width <= 0
-                    or tokens != rows * packed_width or tokens % 64 or maintain_draft_state
-                    or inputs.prefill_positions is not None or inputs.vision_token_indices is not None):
-                raise ValueError("packed prefill requires full-width text-only rows without draft state")
+                    or tokens != rows * packed_width or tokens % 64):
+                raise ValueError("packed prefill requires full-width, 64-aligned token storage")
         elif (mode == "prefill" and rows != 1) or (mode == "decode" and tokens != rows):
             raise ValueError("prefill has one row; decode has one token per row")
         self.inputs, self.requests, self.pool = inputs, requests, pool
@@ -379,11 +381,12 @@ class PreparedDecoderState:
             raise ValueError("single-row residual checkpoint requires a single-row prefill state")
         if self.pool.layout.speculative_tokens and self.maintain_draft_state:
             residual_width = self.pool.layout.geometry.residual_width
-            saved = self.pool.region("target_residual")
-            rope = self.pool.region("target_residual_position")
+            saved = self.pool.reserved_region("target_residual")
+            # Only the MTP ring needs the previous residual's three rotary coordinates.
+            rope = self.pool.reserved_region("target_residual_position") if self.pool.layout.draft_ring_capacity else None
             self._residual = compile_kernel(_residual_checkpoint,
                 (residual, saved, self.qsa.rope_positions, rope, self.inputs.row_slot_ids, self.token_state.active,
-                 self.gdn.query_start_loc, self.inputs.request_state_rows, saved.stride(0), rope.stride(0), 1024,
+                 self.gdn.query_start_loc, self.inputs.request_state_rows, saved.stride(0), 0 if rope is None else rope.stride(0), 1024,
                  self.requests.capacity, residual_width, single_row), (self.rows, triton.cdiv(residual_width, 1024), 1))
 
     def functional(self, *, dynamic_inputs=False):
@@ -499,7 +502,7 @@ class PreparedResume:
     def __init__(self, inputs, requests, pool, sample_hidden, logits, lm_head_weight,
                  completion, frame_index, submission_sequence, *, session, name,
                  local_logits=None, vocabulary_runtime=None, result_runtime=None, coordinator=None,
-                 sampling_workspace=None, workspace=None):
+                 sampling_workspace=None, workspace=None, grammar_delivery=None):
         from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
         from ignition.components.sampling import PreparedSampling
 
@@ -526,9 +529,19 @@ class PreparedResume:
             self.projection = PreparedVocabularyProjection(sample_hidden, lm_head_weight, local_logits, logits,
                 runtime=vocabulary_runtime, session=session, coordinator=coordinator, name=name,
                 activation_mode="auto", workspace=workspace)
+        from hyperflare_recipes.components.grammar_delivery import resolve_grammar_delivery
+
+        resolved_gd = resolve_grammar_delivery(requests, grammar_delivery)
+        self.grammar_delivery = resolved_gd
+        self.compilation_variant = "grammar" if resolved_gd is not None else "shared"
+        self._grammar_inputs = inputs
+        self._grammar_requests = requests
+        self._grammar_sequence = submission_sequence
+        self._grammar_rows = rows
         self.sampler = PreparedSampling(logits, requests, inputs.row_slot_ids[:rows],
             inputs.row_generations[:rows], inputs.live_rows, completion, frame_index, submission_sequence,
-            sample_enabled=inputs.sample_enabled[:rows], workspace=sampling_workspace)
+            sample_enabled=inputs.sample_enabled[:rows], workspace=sampling_workspace,
+            grammar_delivery=resolved_gd if resolved_gd is not None else False)
         self.sampler.prepare()
         from hyperflare_recipes.components.collectives import prepare_sampling_broadcast
 
@@ -554,4 +567,17 @@ class PreparedResume:
         args[1] = hidden
         launch_triton(self._gather.kernel, self._gather.compiled, tuple(args), self._gather.grid,
                       **self._gather.options)
+        if self.grammar_delivery is not None:
+            from ignition.components.grammar_delivery import publish_single_token_grammar_proposals
+
+            inputs = self._grammar_inputs
+            rows = self._grammar_rows
+            publish_single_token_grammar_proposals(
+                self._grammar_requests,
+                inputs.row_slot_ids[:rows],
+                inputs.row_generations[:rows],
+                inputs.live_rows,
+                self._grammar_sequence,
+                grammar_delivery=self.grammar_delivery,
+            )
         self.sampler.run(self.projection(hidden))

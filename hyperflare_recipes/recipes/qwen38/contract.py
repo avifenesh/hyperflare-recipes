@@ -5,7 +5,10 @@
 
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
+from ignition.preparation.execution import GraphSignature
 
+from hyperflare_recipes.components.packed_prefill import packed_prefill_graph_name
+from hyperflare_recipes.components.prompt_logprobs import decoder_graph_shapes
 from hyperflare_recipes.components.steering import bind_steering_contract
 
 VOCABULARY = 248320
@@ -37,6 +40,34 @@ def checkpoint_encoding(name, dtype, shape):
     if name.endswith((".main_k_cache", ".main_v_cache")) and str(dtype) == "torch.float8_e4m3fn" and tuple(shape) == (64, 2, 256):
         return c.CodecEncoding.FP8_PAGE_512
     return c.default_field_encoding(name, dtype, shape)
+
+
+def decoder_signatures(config, inputs, *, modes, terminal, scoring, lookahead):
+    """Keep packed text, singleton image and scored inputs distinct in each serving mode."""
+    for enabled in modes:
+        suffix = "-no-mtp" if config.mtp and not enabled else ""
+        fields = (*inputs.buffers(), "sampling_grammar_mask")
+        if enabled and config.speculative_method == "mtp":
+            fields += ("draft_page_tables",)
+        shapes = decoder_graph_shapes(config.prefill_capacities,
+            () if enabled else reversed(config.batch_capacities), scoring,
+            terminal=terminal, packed=config.packed_prefill_shapes)
+        for kind, sample, batch, width, packed in shapes:
+            bindings = fields
+            if packed:
+                name = packed_prefill_graph_name(batch, width, packed, suffix=suffix)
+                # The vision frontend still supplies per-token rotary positions.
+                bindings = tuple(f for f in fields if f not in ("vision_token_indices", "vision_feature_slot"))
+            elif kind == "decode":
+                name = f"decode{batch}"
+            else:
+                name = f"{kind}{width}{suffix}"
+                if kind == "scored_prefill":
+                    bindings += ("prompt_target_tokens",)
+                if kind == "prefill" and lookahead:
+                    bindings += ("lookahead_token_ids", "lookahead_query_lengths")
+            yield name, GraphSignature(kind, batch, width, bindings,
+                speculation_enabled=enabled, packed_token_capacity=packed), sample
 
 
 def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag, rows=1, embedding_tables=(),

@@ -351,6 +351,23 @@ def test_prepared_model_retains_persistent_storage_until_confirmed_drain(monkeyp
     assert events.count("persistent storage") == 1
 
 
+class _UnfusedDecoderOp:
+    """Exercise the ordinary embedding and PLE path in decoder construction tests."""
+
+    gate = None
+    norm_gain = None
+    eps = 1e-6
+
+    def prepare_embed_init(self):
+        return False
+
+    def prepare_residual_down_mix(self, next_hc):
+        return False
+
+    def prepare_residual_norm(self, norm_gain, *, eps):
+        pass
+
+
 def test_qwen38_decoder_routes_ple_barrier_to_barrier_runtime(monkeypatch):
     """PreparedDecoder keeps PLE's 16-byte readiness barrier on barrier_runtime when layer reductions use DMA."""
     import hyperflare_recipes.components.embedding as embedding_mod
@@ -365,7 +382,7 @@ def test_qwen38_decoder_routes_ple_barrier_to_barrier_runtime(monkeypatch):
 
     seen = {"hc": [], "reduce": [], "ple": [], "attn": []}
 
-    class DummyOp:
+    class DummyOp(_UnfusedDecoderOp):
         def __init__(self, *args, **kwargs):
             self.scratch = SimpleNamespace(output=torch.zeros((1, 1)))
             self.output = torch.zeros((1, 1))
@@ -506,7 +523,7 @@ def _build_stub_decoder_env(monkeypatch, *, tokens=4096, rows=1, mode="prefill",
 
     events = {"combine_norm": [], "hc_triton_gate": {}, "completion": 0, "sampling": 0, "rope_delta": 0, "hidden": 0, "residual": 0}
 
-    class DummyOp:
+    class DummyOp(_UnfusedDecoderOp):
         def __init__(self, *args, **kwargs):
             self.scratch = SimpleNamespace(output=torch.zeros((1, 1)))
             self.output = torch.zeros((1, 1))
@@ -647,6 +664,32 @@ def _build_stub_decoder_env(monkeypatch, *, tokens=4096, rows=1, mode="prefill",
     )
     qsa_states = {i: None for i in range(3, 48, 4)}
     return decoder_mod, weights, scratch, state, qsa_states, events
+
+
+@pytest.mark.parametrize("maintain_draft_state", [False, True])
+def test_packed_terminal_prefill_keeps_every_prompt_tail(monkeypatch, maintain_draft_state):
+    from hyperflare_recipes.recipes.qwen38.decoder_state import PreparedDecoderState
+
+    decoder_mod, weights, scratch, stub, qsa_states, events = _build_stub_decoder_env(
+        monkeypatch, tokens=512, rows=4, mode="prefill", world_size=1
+    )
+    state = object.__new__(PreparedDecoderState)
+    vars(state).update(vars(stub))
+    state.maintain_draft_state = maintain_draft_state
+    decoder = decoder_mod.PreparedDecoder(
+        weights, scratch, state, qsa_states, None, None, None,
+        None, None, None, session=None, name="packed-terminal-prefill-b4-w128-p512",
+    )
+    assert not decoder.last_layer_single_row_tail
+    assert not decoder._single_row_final_mixer
+    assert events["hidden"] == events["sampling"] == events["residual"] == 1
+    if not maintain_draft_state:
+        # DFlash2 must keep features for each request, even with a short draft window.
+        metadata = SimpleNamespace(positions=torch.zeros(512, dtype=torch.int64),
+                                   starts=torch.zeros(4, dtype=torch.int64))
+        draft = SimpleNamespace(target_layers=(5, 15, 25, 35, 45), attention=SimpleNamespace(window=256))
+        decoder.capture_context(metadata, draft, compact_prefill=True)
+        assert decoder.auxiliary.shape == (512, 5 * 2560)
 
 
 def test_qwen38_decoder_non_sampling_prefill_omits_tail_and_validates_mode(monkeypatch):
@@ -835,6 +878,10 @@ def test_qualify_graph_execution_scenario_dispatches_terminal_prefill(tmp_path, 
     commands = [cmd for group in scenario.groups for cmd in group]
     executed = {cmd["graph"] for cmd in commands}
     assert executed == set(signatures)
+    # A packed per-request width must never select a nonexistent terminal_prefill128.
+    signatures["packed-terminal-prefill-b4-w128-p512"] = GraphSignature(
+        "terminal_prefill", 4, 128, (), packed_token_capacity=512)
+    assert 128 not in Scenario(model, FakeTokenizer(), image, tmp_path).terminal_prefill_capacities
     if has_terminal:
         term_cmds = [cmd for cmd in commands if cmd["graph"] == f"terminal_prefill{chunk}"]
         assert len(term_cmds) >= 4

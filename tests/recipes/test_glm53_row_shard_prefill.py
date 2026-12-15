@@ -341,11 +341,13 @@ def test_glm53_parameters_gate_row_shard_prefill_and_attention():
     ctx_tp4 = ParameterContext(recipe=recipe.RECIPE, checkpoint=recipe.RECIPE.checkpoints[1], gpus=sm120, world_size=4)
     enabled.validate(ctx_tp4)
     assert enabled.filter_world_sizes((1, 2, 4), ctx_tp4) == (2, 4)
-    assert enabled.adjust_weights_bytes(1000, ctx_tp4) == 1000
 
     ctx_tp2 = ParameterContext(recipe=recipe.RECIPE, checkpoint=recipe.RECIPE.checkpoints[1], gpus=sm120[:2], world_size=2)
     enabled.validate(ctx_tp2)
-    assert enabled.adjust_weights_bytes(1000, ctx_tp2) == 1000
+    for ctx in (ctx_tp2, ctx_tp4):
+        assert recipe.RECIPE.weights_bytes(ctx.checkpoint, ctx.world_size, enabled) == recipe.RECIPE.weights_bytes(
+            ctx.checkpoint, ctx.world_size,
+        )
 
     ctx_tp1 = ParameterContext(recipe=recipe.RECIPE, checkpoint=recipe.RECIPE.checkpoints[1], gpus=sm120[:1], world_size=1)
     with pytest.raises(UsageError, match="requires tensor parallelism"):
@@ -876,6 +878,7 @@ def test_cp1_mla_pipelined_forwards_metadata_and_avoids_snapshot_on_lower_storag
     layer.mlp_quarters = False
     layer.next_row_shard_attention = False
     layer.defer_post = False
+    layer.steering = None
     layer.attention_hc = lambda src: (src, src, src, src)
     layer.mlp_hc = lambda att, res, post, comb: (res, post, comb, att)
     layer._sync_gather = lambda gather, sh, tok, dependencies=(): torch.cat([sh] * 4, dim=0)

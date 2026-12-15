@@ -608,7 +608,8 @@ def test_multihost_export_dispatches_with_configured_cache(host, tmp_path, monke
     entry = cache / 'models' / 'qwen38' / 'gb202-tp2-test'
     calls = []
 
-    def export_hosts(args):
+    def export_hosts(args, *, destination=None):
+        assert destination is None
         calls.append((args.ranks, args.rendezvous, _OPTIONS.get().cache))
         return 0, types.SimpleNamespace(entry_path=entry)
 

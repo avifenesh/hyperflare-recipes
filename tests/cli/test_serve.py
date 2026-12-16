@@ -609,14 +609,13 @@ def test_multihost_export_dispatches_with_configured_cache(host, tmp_path, monke
     calls = []
 
     def export_hosts(args, *, destination=None):
-        assert destination is None
-        calls.append((args.ranks, args.rendezvous, _OPTIONS.get().cache))
+        calls.append((args.ranks, args.rendezvous, _OPTIONS.get().cache, destination))
         return 0, types.SimpleNamespace(entry_path=entry)
 
     monkeypatch.setattr(serve, '_export_hosts', export_hosts)
     assert main(['export', 'qwen3.8-flash', '--ranks', '2', '--rendezvous', '127.0.0.1:29630',
                  '--config', str(config)]) == 0
-    assert calls == [(2, '127.0.0.1:29630', cache)]
+    assert calls == [(2, '127.0.0.1:29630', cache, None)]
     assert f'Exported cache entry: {entry}' in capsys.readouterr().out
     assert _OPTIONS.get() is None
 

@@ -514,6 +514,27 @@ def _packed_proposal_depth(batch: int, packed_tokens: int, max_drafts: int) -> i
     return min(max_drafts, packed_tokens - 1)
 
 
+@dataclass(frozen=True)
+class _DecodePolicy:
+    """Decode prologue fusion policy passed to SpeculativePreparation.
+
+    ``fuse_decode_prologue=True`` also sets the default for
+    ``early_engram_publish`` in ``PreparedPackedSpeculativeRound``.
+    """
+
+    fuse_decode_prologue: bool = True
+
+
+@dataclass(frozen=True)
+class _SpeculationPolicy:
+    """Speculation policy container read by parallel draft and packed speculation."""
+
+    decode: _DecodePolicy = _DecodePolicy()
+
+
+_SPECULATION_POLICY = _SpeculationPolicy()
+
+
 def _prepare_speculation_catalog(config, speculation, *, add, buffers,
                                  forward_inputs, host_allocate, device):
     if speculation is None:
@@ -1678,6 +1699,71 @@ def _compile_worker_scope(device, *, is_exl3: bool, world_size: int):
     return contextlib.nullcontext()
 
 
+def _preflight_exl3_engram_tables(metadata_path: Path, manifest) -> None:
+    """Verify external FP8 Engram tables are indexed and readable before loading 40 EXL3 backbone layers."""
+    from ignition.preparation.checkpoint_source import source_size
+
+    cfg_file = metadata_path / "config.json"
+    if not cfg_file.is_file():
+        return
+    raw = json.loads(cfg_file.read_text())
+    text = raw.get("text_config")
+    if not isinstance(text, dict):
+        return
+    engram_layers = text.get("engram_layer_ids") or ()
+    engram_counts = text.get("engram_num_embeddings") or ()
+    if len(engram_counts) != len(engram_layers):
+        raise ValueError(
+            "DeepSeek V4.1 EXL3 config has mismatched engram_layer_ids "
+            f"({len(engram_layers)}) and engram_num_embeddings ({len(engram_counts)})"
+        )
+    if not engram_layers:
+        return
+    tensors = getattr(manifest, "tensors", None)
+    snapshot = getattr(manifest, "snapshot", None)
+    if not isinstance(tensors, Mapping):
+        return
+    missing: list[str] = []
+    for layer, raw_rows in zip(engram_layers, engram_counts, strict=True):
+        expected_rows = int(raw_rows)
+        for suffix, columns, expected_dtype in (("weight", 256, "F8_E4M3"), ("scale", 8, "F8_E8M0")):
+            name = f"layers.{layer}.engram.embed.{suffix}"
+            entry = tensors.get(name)
+            if entry is None:
+                missing.append(name)
+                continue
+            if (
+                tuple(entry.shape) != (expected_rows, columns)
+                or entry.dtype != expected_dtype
+            ):
+                raise ValueError(
+                    f"{name}: invalid Engram table geometry or dtype "
+                    f"(expected {expected_dtype} {(expected_rows, columns)}, "
+                    f"got {entry.dtype} {tuple(entry.shape)})"
+                )
+            if snapshot is not None:
+                shard_path = Path(snapshot) / entry.shard
+                try:
+                    shard_bytes = int(source_size(shard_path))
+                except (OSError, KeyError):
+                    missing.append(f"{name} (shard {entry.shard})")
+                    continue
+                offset = getattr(entry, "offset", None)
+                needed = expected_rows * columns
+                if offset is not None and int(offset) + needed > shard_bytes:
+                    raise ValueError(
+                        f"{name}: Engram table payload exceeds shard {entry.shard} size "
+                        f"({int(offset) + needed} > {shard_bytes})"
+                    )
+    if missing:
+        raise ValueError(
+            "DeepSeek V4.1 EXL3 checkpoint is missing required Engram table tensor(s): "
+            f"{", ".join(missing)}; merge and index the external FP8 Engram shards "
+            "(for example model-00047-of-00048.safetensors and model-00048-of-00048.safetensors "
+            "from the matching DeepSeek-V4.1-Flash base checkpoint) into the snapshot before exporting"
+        )
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=None):
@@ -1728,6 +1814,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             raise ValueError(
                 "DeepSeek V4.1 EXL3 checkpoints do not support tiered MoE offload or --offload-extents-dir"
             )
+        _preflight_exl3_engram_tables(metadata_path, manifest)
     tmx_source = (
         None
         if is_exl3
@@ -2012,7 +2099,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                     None if config.is_dfly2 else PreparedMarkov,
                 ),
                 block_size=config.draft_block_size if config.is_dfly2 else None,
-                logit_offset=1 if config.is_dfly2 else 0)
+                logit_offset=1 if config.is_dfly2 else 0,
+                logprob_single_exchange=True,
+                policy=_SPECULATION_POLICY)
 
     scoring = PromptScoring.allocate(config, device, buffers, frame=frame, group=group,
         ipc=core_storage.peer_storage, runtime=collective, coordinator=coordinator)
@@ -2095,6 +2184,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                         batch = PreparedBatch(inputs, requests, metadata[name], mode=mode, shard=shard, pool=pool,
                             input_vocabulary=INPUT_VOCABULARY if vision_state is not None else None,
                             validate_prefill=vision_state.validate_prefill if vision_state is not None and mode == "prefill" else None,
+                            fuse_decode_prologue=(mode == "decode"),
                             )
                         ctx_factory = (
                             (PreparedDFly2Context if graph_kind == "scored_prefill" else _CONTEXT_DFLY2)

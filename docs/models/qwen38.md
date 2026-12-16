@@ -74,6 +74,9 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
       served both kinds of prompts with the default five MTP draft
       tokens, five DFlash2 draft tokens and seven Tether v4 draft
       tokens. The Tether export used Tether PLE and an NVFP4 draft head.
+      An export with five MTP draft tokens and `--prompt-logprobs`
+      served scored prompts of 19, 57 and 128 tokens alongside nine
+      unscored requests.
     - Replay covered a one-token prompt and continuations after 63 and
       4,096 tokens. With ordered expert reductions, one and three live
       text rows in the same packed graph gave identical prefill logits.

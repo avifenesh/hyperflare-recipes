@@ -212,7 +212,7 @@ def test_packed_prefill_slot_mapping_and_endpoints():
         # Each failed packed launch must leave the prefix and any replacement intact.
         inputs.token_ids[:65].fill_(999)
         for fault in ("stale", "all_stale", "terminal", "long", "empty", "overflow", "live",
-                      "duplicate", "out_of_range", "pending"):
+                      "duplicate", "out_of_range", "negative_only", "past_end_only", "pending"):
             inputs.live_rows.fill_(3)
             inputs.row_slot_ids[:3].copy_(torch.tensor([2, 0, 3], device=device))
             inputs.row_generations[:3].copy_(torch.tensor([13, 11, 14], device=device))
@@ -227,6 +227,9 @@ def test_packed_prefill_slot_mapping_and_endpoints():
                 inputs.row_generations[:3] -= 1
             elif fault == "out_of_range":
                 inputs.row_slot_ids[1] = requests.capacity
+            elif fault in ("negative_only", "past_end_only"):
+                inputs.live_rows.fill_(1)
+                inputs.row_slot_ids[0] = -1 if fault == "negative_only" else requests.capacity
             elif fault == "terminal":
                 requests.status[0] = 2
             elif fault == "long":
@@ -246,9 +249,10 @@ def test_packed_prefill_slot_mapping_and_endpoints():
             before = pool.backing.clone()
             pending = requests.pending_token.clone()
             graph.replay()
-            if fault == "all_stale":
-                assert requests.status.tolist() == [1, 0, 1, 1]
-                assert not requests.error_code.count_nonzero()
+            if fault in ("all_stale", "negative_only", "past_end_only"):
+                # No live row names a current request to receive the batch error.
+                assert requests.status.tolist() == [1, 0, 1, 1], fault
+                assert not requests.error_code.count_nonzero(), fault
             else:
                 untouched = fault in ("stale", "terminal", "duplicate", "out_of_range")
                 status = 2 if fault == "terminal" else 1 if untouched else 3
@@ -256,6 +260,7 @@ def test_packed_prefill_slot_mapping_and_endpoints():
                 assert requests.error_code.tolist() == [0 if untouched else 32, 0, 32, 32], fault
             assert torch.equal(requests.pending_token, pending), fault
             assert torch.equal(pool.backing, before), fault
+            assert (mapping == -1).all(), fault
             assert not sample.count_nonzero(), fault
     finally:
         graph.reset()
@@ -376,6 +381,17 @@ def test_packed_mtp_feedback_and_singleton_image_share_request_state():
         assert result.qsa.slot_mapping[:4].tolist() == [24 * 64 + 63, 25 * 64, 28 * 64, 28 * 64 + 1]
         assert saved[1:, 0].tolist() == [2, 1, 1, 5]
         assert torch.equal(image_state, pool.backing[2])
+
+        # An invalid slot alone cannot reuse the preceding launch's draft rows.
+        committed = pool.backing.clone()
+        inputs.live_rows.fill_(1)
+        inputs.row_slot_ids[0] = requests.capacity
+        packed.replay()
+        assert not result.qsa.query_start_loc.count_nonzero()
+        assert (result.qsa.slot_mapping == -1).all()
+        assert requests.status.tolist() == [1] * 4
+        assert not requests.error_code.count_nonzero()
+        assert torch.equal(pool.backing, committed)
 
         # A pending token, including ID zero, belongs to verification, never prefill.
         requests.pending_token.copy_(torch.arange(4, device=device))

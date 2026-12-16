@@ -159,6 +159,7 @@ def test_mxfp8_prompt_scoring_releases_tuning_scratch():
         torch.testing.assert_close(result[:, 0], torch.arange(rows, dtype=torch.int32))
         torch.testing.assert_close(result[:, 1].view(torch.float32),
             torch.full((rows,), -math.log(vocab)), atol=3e-5, rtol=0)
+    # A successful CoreStorage context exit keeps persistent mappings alive for replay.
     storage.close()
 
 

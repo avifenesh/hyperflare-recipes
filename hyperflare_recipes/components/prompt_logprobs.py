@@ -227,7 +227,6 @@ class PreparedPromptScoring:
         elif isinstance(weight, TensorFP8Weight):
             projection_type, options = TensorFP8Projection, {}
         else:
-            # Priming retains the arena while tuning releases each transient projection buffer.
             projection_type, options = QuantizedProjection, dict(activation_mode="auto", workspace=workspace)
         for start in range(0, source.shape[0], rows):
             count = min(rows, source.shape[0] - start)

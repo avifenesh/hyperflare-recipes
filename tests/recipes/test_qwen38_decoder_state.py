@@ -211,7 +211,8 @@ def test_packed_prefill_slot_mapping_and_endpoints():
 
         # Each failed packed launch must leave the prefix and any replacement intact.
         inputs.token_ids[:65].fill_(999)
-        for fault in ("stale", "terminal", "long", "empty", "overflow", "live", "duplicate", "pending"):
+        for fault in ("stale", "all_stale", "terminal", "long", "empty", "overflow", "live",
+                      "duplicate", "out_of_range", "pending"):
             inputs.live_rows.fill_(3)
             inputs.row_slot_ids[:3].copy_(torch.tensor([2, 0, 3], device=device))
             inputs.row_generations[:3].copy_(torch.tensor([13, 11, 14], device=device))
@@ -222,6 +223,10 @@ def test_packed_prefill_slot_mapping_and_endpoints():
             pool.consumed_tokens[1, 0] = 131
             if fault == "stale":
                 inputs.row_generations[1] -= 1
+            elif fault == "all_stale":
+                inputs.row_generations[:3] -= 1
+            elif fault == "out_of_range":
+                inputs.row_slot_ids[1] = requests.capacity
             elif fault == "terminal":
                 requests.status[0] = 2
             elif fault == "long":
@@ -241,10 +246,14 @@ def test_packed_prefill_slot_mapping_and_endpoints():
             before = pool.backing.clone()
             pending = requests.pending_token.clone()
             graph.replay()
-            untouched = fault in ("stale", "terminal", "duplicate")
-            status = 2 if fault == "terminal" else 1 if untouched else 3
-            assert requests.status.tolist() == [status, 0, 3, 3], fault
-            assert requests.error_code.tolist() == [0 if untouched else 32, 0, 32, 32], fault
+            if fault == "all_stale":
+                assert requests.status.tolist() == [1, 0, 1, 1]
+                assert not requests.error_code.count_nonzero()
+            else:
+                untouched = fault in ("stale", "terminal", "duplicate", "out_of_range")
+                status = 2 if fault == "terminal" else 1 if untouched else 3
+                assert requests.status.tolist() == [status, 0, 3, 3], fault
+                assert requests.error_code.tolist() == [0 if untouched else 32, 0, 32, 32], fault
             assert torch.equal(requests.pending_token, pending), fault
             assert torch.equal(pool.backing, before), fault
             assert not sample.count_nonzero(), fault

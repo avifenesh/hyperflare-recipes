@@ -878,10 +878,6 @@ def test_qualify_graph_execution_scenario_dispatches_terminal_prefill(tmp_path, 
     commands = [cmd for group in scenario.groups for cmd in group]
     executed = {cmd["graph"] for cmd in commands}
     assert executed == set(signatures)
-    # A packed per-request width must never select a nonexistent terminal_prefill128.
-    signatures["packed-terminal-prefill-b4-w128-p512"] = GraphSignature(
-        "terminal_prefill", 4, 128, (), packed_token_capacity=512)
-    assert 128 not in Scenario(model, FakeTokenizer(), image, tmp_path).terminal_prefill_capacities
     if has_terminal:
         term_cmds = [cmd for cmd in commands if cmd["graph"] == f"terminal_prefill{chunk}"]
         assert len(term_cmds) >= 4
@@ -889,6 +885,19 @@ def test_qualify_graph_execution_scenario_dispatches_terminal_prefill(tmp_path, 
         nonterm_cmds = [cmd for cmd in commands if cmd["graph"] == f"prefill{chunk}"]
         assert nonterm_cmds
         assert all(next(iter(cmd["expected_records"].values()))["token"] == -1 for cmd in nonterm_cmds)
+
+    # Exercise the same width as both an ordinary prefill and a packed tail.
+    # Qualification must dispatch the former and report the uncovered graph.
+    packed = "packed-terminal-prefill-b4-w128-p512"
+    signatures["prefill128"] = GraphSignature("prefill", 1, 128, ())
+    signatures[packed] = GraphSignature("terminal_prefill", 4, 128, (), packed_token_capacity=512)
+    model.serving_graphs = tuple(signatures)
+    scenario = Scenario(model, FakeTokenizer(), image, tmp_path)
+    with pytest.raises(ValueError, match="scenario must execute every prepared graph variant"):
+        scenario.build()
+    executed = {cmd["graph"] for group in scenario.groups for cmd in group}
+    assert "prefill128" in executed
+    assert executed == set(signatures) - {packed}
 
 
 def test_qualify_replay_floor_prefill_graph_name():

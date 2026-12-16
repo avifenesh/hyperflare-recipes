@@ -8,7 +8,7 @@ from ignition.preparation import runtime_core_pb2 as p
 from ignition.preparation.execution import GraphSignature
 
 from hyperflare_recipes.components.packed_prefill import packed_prefill_graph_name
-from hyperflare_recipes.components.prompt_logprobs import decoder_graph_shapes
+from hyperflare_recipes.components.prompt_logprobs import prefill_modes, prefill_variants
 from hyperflare_recipes.components.steering import bind_steering_contract
 
 VOCABULARY = 248320
@@ -49,25 +49,27 @@ def decoder_signatures(config, inputs, *, modes, terminal, scoring, lookahead):
         fields = (*inputs.buffers(), "sampling_grammar_mask")
         if enabled and config.speculative_method == "mtp":
             fields += ("draft_page_tables",)
-        shapes = decoder_graph_shapes(config.prefill_capacities,
-            () if enabled else reversed(config.batch_capacities), scoring,
-            terminal=terminal, packed=config.packed_prefill_shapes)
-        for kind, sample, batch, width, packed in shapes:
-            bindings = fields
-            if packed:
-                name = packed_prefill_graph_name(batch, width, packed, suffix=suffix)
-                # The vision frontend still supplies per-token rotary positions.
-                bindings = tuple(f for f in fields if f not in ("vision_token_indices", "vision_feature_slot"))
-            elif kind == "decode":
-                name = f"decode{batch}"
-            else:
-                name = f"{kind}{width}{suffix}"
-                if kind == "scored_prefill":
-                    bindings += ("prompt_target_tokens",)
-                if kind == "prefill" and lookahead:
-                    bindings += ("lookahead_token_ids", "lookahead_query_lengths")
-            yield name, GraphSignature(kind, batch, width, bindings,
-                speculation_enabled=enabled, packed_token_capacity=packed), sample
+        decodes = () if enabled else reversed(config.batch_capacities)
+        for kind, mode, capacities in prefill_modes(config.prefill_capacities, decodes, scoring):
+            for capacity in capacities:
+                batch, width = (1, capacity) if mode == "prefill" else (capacity, 1)
+                for graph_kind, sample in prefill_variants(kind, capacity, terminal):
+                    name = f"decode{batch}" if mode == "decode" else f"{graph_kind}{width}{suffix}"
+                    bindings = fields
+                    if graph_kind == "scored_prefill":
+                        bindings += ("prompt_target_tokens",)
+                    if graph_kind == "prefill" and lookahead:
+                        bindings += ("lookahead_token_ids", "lookahead_query_lengths")
+                    yield name, GraphSignature(graph_kind, batch, width, bindings,
+                        speculation_enabled=enabled), sample
+
+        # The vision frontend supplies rotary positions for text, but only
+        # singleton prompts can address image features.
+        text = tuple(f for f in fields if f not in ("vision_token_indices", "vision_feature_slot"))
+        for batch, width, tokens in config.packed_prefill_shapes:
+            name = packed_prefill_graph_name(batch, width, tokens, suffix=suffix)
+            yield name, GraphSignature("terminal_prefill", batch, width, text,
+                speculation_enabled=enabled, packed_token_capacity=tokens), True
 
 
 def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag, rows=1, embedding_tables=(),

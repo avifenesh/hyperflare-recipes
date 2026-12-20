@@ -15,7 +15,7 @@ pytestmark = pytest.mark.skipif(not (os.environ.get('FLARE_RUN_CUDA_TESTS') and 
 @pytest.mark.parametrize("bias_dtype", [None, torch.bfloat16])
 @torch.no_grad()
 def test_indexed_draft_scores_match_dense_replay(size, bias_dtype):
-    from hyperflare_recipes.components.draft_sampling import PreparedDraftDistribution
+    from hyperflare_recipes.components.draft_sampling import PreparedDraftBlockBroadcast, PreparedDraftDistribution
     from ignition.components.sampling import DeviceRequestState, RUNNING
 
     device = torch.device("cuda:0")
@@ -33,6 +33,7 @@ def test_indexed_draft_scores_match_dense_replay(size, bias_dtype):
     epochs = torch.full((batch,), 7, dtype=torch.int64, device=device)
     live = torch.tensor([batch], dtype=torch.int32, device=device)
     seed = slots.long() + 931
+    offset = torch.zeros_like(seed)
     ids = torch.arange(size, device=device) * 31
     candidates = ids[:3].expand(batch, -1).contiguous()
     head = torch.randn((batch, 3, size), device=device, generator=gen)[:, 1]
@@ -41,7 +42,7 @@ def test_indexed_draft_scores_match_dense_replay(size, bias_dtype):
     def operation():
         logits = torch.zeros((batch, 1, vocab), device=device)
         return PreparedDraftDistribution(logits, state, slots, epochs, live, candidates, prefix_offset=2,
-                                         seed=seed, offset=torch.zeros_like(seed), sampled=torch.zeros_like(seed))
+                                         seed=seed, offset=offset, sampled=torch.zeros_like(seed))
 
     dense, indexed = operation(), operation()
     for bad in (ids.flip(0), ids.int(), ids * 0, ids + vocab, ids - 1):
@@ -52,21 +53,64 @@ def test_indexed_draft_scores_match_dense_replay(size, bias_dtype):
     indexed.bind_logits(head, bias, token_ids=ids)
     dense.prepare()
     indexed.prepare()
+    indexed.logits.fill_(float("nan"))
+    indexed.prepare_scores()
+    expected = torch.full_like(indexed.logits[:, 0], -torch.inf)
+    expected.index_copy_(1, ids, head if bias is None else head + bias.float())
+    assert torch.equal(indexed.logits[:, 0], expected)
+    released = operation()
+    released.bind_logits(head, bias, token_ids=ids)
+    released.prepare()
+    released.release_scratch()
+    work = {k: torch.empty(shape, dtype=dtype, device=device) for k, (shape, dtype) in released.layout.items()}
+    narrow_stride = torch.empty_like(head.contiguous())
+    streamed = operation()
+    streamed.bind_logits(head, bias, token_ids=ids)
+    streamed.prepare()
+    tokens = torch.empty((batch, 1), device=device, dtype=torch.int64)
+    sampled = torch.empty_like(seed)
+    valid = torch.empty_like(tokens, dtype=torch.bool)
+    probabilities = torch.empty_like(dense.probabilities)
+    active = torch.ones_like(seed, dtype=torch.bool)
+    limits = torch.full_like(slots, 2)
+    broadcast = PreparedDraftBlockBroadcast([streamed], tokens, probabilities, valid, sampled, runtime=None,
+                                            session=None, coordinator=None, name="indexed")
+    streamed.functional()
+    scratch = {k: torch.empty(shape, dtype=dtype, device=device) for k, (shape, dtype) in streamed.layout.items()}
+    assert not streamed._write_dense
+    for bad in (head[:, :-1], head[:1], head.bfloat16(), head[:, :1].expand_as(head), None):
+        with pytest.raises(ValueError, match="runtime indexed"):
+            streamed.run(scratch, source_logits=bad, source_bias=bias)
+    with pytest.raises(ValueError, match="runtime indexed"):
+        streamed.run(scratch, source_logits=head, source_bias=head if bias is None else bias[:, :-1])
 
     def draw():
         dense.logits[:, 0].fill_(-torch.inf).index_copy_(1, ids, head if bias is None else head + bias.float())
         dense()
         indexed()
+        narrow_stride.copy_(head)
+        work["probabilities"].fill_(float("nan"))
+        released.run(work, source_logits=narrow_stride)
+        state_out = broadcast.begin(device)
+        scratch["support_ids"] = state_out["support_ids"][0]
+        scratch["support_probabilities"] = state_out["support_probabilities"][0]
+        streamed.run(scratch, source_logits=head, source_bias=bias, candidates=candidates,
+                     seed=seed, offset=offset, sampled=sampled)
+        broadcast.retain(state_out, 0, scratch, sampled)
+        broadcast.finish(state_out, tokens, probabilities, valid, sampled, active, limits)
 
     draw()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         draw()
-    for mode in ("random", "ties", "penalties", "grammar", "masked", "inactive"):
+    for mode in ("random", "ties", "boundary", "penalties", "grammar", "masked", "inactive"):
         if mode == "ties":
             head.zero_()
             if bias is not None:
                 bias.zero_()
+        elif mode == "boundary":
+            head[:, 120:420] = 1
+            head[:, -7:] = 2
         elif mode == "penalties":
             state.top_k.zero_()
             state.histogram[:, ids[::3]] = 2
@@ -83,6 +127,16 @@ def test_indexed_draft_scores_match_dense_replay(size, bias_dtype):
         assert torch.equal(indexed.valid, dense.valid), mode
         assert torch.equal(indexed.sampled, dense.sampled), mode
         assert torch.equal(indexed.probabilities.view(torch.int32), dense.probabilities.view(torch.int32)), mode
+        assert torch.equal(released.sampled, dense.sampled) and torch.equal(released.valid, dense.valid), mode
+        assert torch.equal(work["probabilities"].view(torch.int32), dense.probabilities.view(torch.int32)), mode
+        assert torch.equal(valid, dense.valid) and torch.equal(sampled, dense.sampled), mode
+        assert torch.equal(probabilities.view(torch.int32), dense.probabilities.view(torch.int32)), mode
+        if mode in ("ties", "boundary"):
+            # Local tiles may retain different candidates. The second pass selects
+            # only 64 keys from the pooled candidates before normalizing probabilities.
+            chosen = torch.nonzero(probabilities[0, 0]).flatten()
+            wanted = ids[2:66] if mode == "ties" else torch.cat((ids[120:177], ids[-7:]))
+            assert torch.equal(chosen, wanted), (mode, chosen)
 
 
 @pytest.mark.parametrize('batch,vocab,dtype,compiled,prefix', [

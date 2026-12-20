@@ -11,6 +11,80 @@ pytestmark = pytest.mark.skipif(not (os.environ.get('FLARE_RUN_CUDA_TESTS') and 
                                 reason='set FLARE_RUN_CUDA_TESTS=1 on a CUDA host')
 
 
+@pytest.mark.parametrize("size", [8192, 8179])
+@pytest.mark.parametrize("bias_dtype", [None, torch.bfloat16])
+@torch.no_grad()
+def test_indexed_draft_scores_match_dense_replay(size, bias_dtype):
+    from hyperflare_recipes.components.draft_sampling import PreparedDraftDistribution
+    from ignition.components.sampling import DeviceRequestState, RUNNING
+
+    device = torch.device("cuda:0")
+    batch, vocab = 4, 262144
+    gen = torch.Generator(device=device).manual_seed(1220)
+    state = DeviceRequestState.allocate(device, vocab_size=vocab, capacity=batch)
+    state.generation.fill_(7)
+    state.status.fill_(RUNNING)
+    state.histogram.zero_()
+    state.parameters.copy_(torch.tensor([.8, .9, .02, 1.2, .4, .15], device=device))
+    state.top_k.fill_(17)
+    state.grammar_mask.fill_(-1)
+    state.grammar_enabled.zero_()
+    slots = torch.arange(batch, dtype=torch.int32, device=device)
+    epochs = torch.full((batch,), 7, dtype=torch.int64, device=device)
+    live = torch.tensor([batch], dtype=torch.int32, device=device)
+    seed = slots.long() + 931
+    ids = torch.arange(size, device=device) * 31
+    candidates = ids[:3].expand(batch, -1).contiguous()
+    head = torch.randn((batch, 3, size), device=device, generator=gen)[:, 1]
+    bias = None if bias_dtype is None else torch.randn(head.shape, device=device, generator=gen, dtype=bias_dtype)
+
+    def operation():
+        logits = torch.zeros((batch, 1, vocab), device=device)
+        return PreparedDraftDistribution(logits, state, slots, epochs, live, candidates, prefix_offset=2,
+                                         seed=seed, offset=torch.zeros_like(seed), sampled=torch.zeros_like(seed))
+
+    dense, indexed = operation(), operation()
+    for bad in (ids.flip(0), ids.int(), ids * 0, ids + vocab, ids - 1):
+        with pytest.raises(ValueError, match="ascending"):
+            indexed.bind_logits(head, bias, token_ids=bad)
+    with pytest.raises(ValueError, match="separate dense"):
+        indexed.bind_logits(indexed.logits[:, 0, :size], token_ids=ids)
+    indexed.bind_logits(head, bias, token_ids=ids)
+    dense.prepare()
+    indexed.prepare()
+
+    def draw():
+        dense.logits[:, 0].fill_(-torch.inf).index_copy_(1, ids, head if bias is None else head + bias.float())
+        dense()
+        indexed()
+
+    draw()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        draw()
+    for mode in ("random", "ties", "penalties", "grammar", "masked", "inactive"):
+        if mode == "ties":
+            head.zero_()
+            if bias is not None:
+                bias.zero_()
+        elif mode == "penalties":
+            state.top_k.zero_()
+            state.histogram[:, ids[::3]] = 2
+        elif mode == "grammar":
+            state.grammar_enabled.fill_(1)
+            state.grammar_mask.zero_()
+            state.grammar_mask[:, 0] = 1
+        elif mode == "masked":
+            state.grammar_mask[0].zero_()
+        elif mode == "inactive":
+            live.fill_(1)
+        indexed.probabilities.fill_(float("nan"))
+        graph.replay()
+        assert torch.equal(indexed.valid, dense.valid), mode
+        assert torch.equal(indexed.sampled, dense.sampled), mode
+        assert torch.equal(indexed.probabilities.view(torch.int32), dense.probabilities.view(torch.int32)), mode
+
+
 @pytest.mark.parametrize('batch,vocab,dtype,compiled,prefix', [
     (1, 17, torch.float32, False, 0),
     (4, 10000, torch.bfloat16, True, 3),
